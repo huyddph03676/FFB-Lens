@@ -13,10 +13,14 @@ import { tiktokProfileContext, tiktokVideoFromUrl } from './tiktok/context';
 import { englishUi, translateError, type Language } from './i18n';
 import type { DateRange, Filters, Reel, SortKey } from './types';
 import { activeBrowserTab, readableActiveTab } from './browser/active-tab';
+import { batchAccounts, type BatchAccount, type ScanPlatform } from './browser/batch-accounts';
 
 declare const chrome: {
   tabs?: {
     query(queryInfo: { active: boolean; currentWindow?: boolean; lastFocusedWindow?: boolean }): Promise<Array<{ id?: number; url?: string }>>;
+    create(options: { active: boolean }): Promise<{ id?: number }>;
+    update(tabId: number, options: { url: string }): Promise<unknown>;
+    remove(tabId: number): Promise<void>;
     sendMessage(tabId: number, message: unknown): Promise<unknown>;
     reload(tabId: number): Promise<void>;
     onUpdated: {
@@ -63,6 +67,13 @@ app.innerHTML = `
       <p id="page-status" class="field-help">Mở mục Reels Facebook hoặc hồ sơ TikTok rồi bấm biểu tượng FFB Lens.</p>
       <div class="scan-controls"><label class="control"><span>GIỚI HẠN LẦN CUỘN</span><select id="scan-steps"><option value="10">10 lần</option><option value="30" selected>30 lần</option><option value="60">60 lần</option><option value="100">100 lần</option></select></label><button id="scan-start" class="button primary" type="button">Quét video trên tab</button><button id="scan-stop" class="button ghost" type="button" disabled>Dừng</button></div>
       <div id="scan-status" class="scan-status" role="status" aria-live="polite">Chưa quét. Chrome sẽ hỏi quyền đọc Facebook hoặc TikTok khi bạn bấm Quét lần đầu.</div>
+      <div class="batch-scan">
+        <div class="batch-heading"><strong>Quét lại danh sách tài khoản</strong><span>Quét lần lượt các tài khoản đã lưu trên nền tảng bạn chọn.</span></div>
+        <div class="batch-controls"><label class="control"><span>NỀN TẢNG</span><select id="batch-platform"><option value="facebook">Facebook</option><option value="tiktok">TikTok</option></select></label><button id="batch-start" class="button ghost" type="button">Quét tất cả</button><button id="batch-stop" class="button ghost" type="button" disabled>Dừng</button></div>
+        <p id="batch-coverage" class="field-help"></p>
+        <div id="batch-status" class="batch-status" role="status" aria-live="polite"></div>
+        <ol id="batch-log" class="batch-log"></ol>
+      </div>
       <details class="secondary-import"><summary>Ghi một video thủ công</summary><form id="manual-form" class="manual-form">
         <label class="field-label" for="manual-url">URL video <span>· bắt buộc</span></label>
         <input id="manual-url" type="url" placeholder="https://www.facebook.com/reel/123456…" required spellcheck="false" />
@@ -70,7 +81,7 @@ app.innerHTML = `
         <div class="manual-metrics"><label class="control"><span>LƯỢT XEM</span><input id="manual-views" inputmode="decimal" placeholder="1.2M" /></label><label class="control"><span>LƯỢT THÍCH</span><input id="manual-likes" inputmode="decimal" placeholder="Tùy chọn" /></label><label class="control"><span>BÌNH LUẬN</span><input id="manual-comments" inputmode="decimal" placeholder="Tùy chọn" /></label><label class="control"><span>CHIA SẺ</span><input id="manual-shares" inputmode="decimal" placeholder="Tùy chọn" /></label></div>
         <label class="control"><span>CAPTION · TÙY CHỌN</span><textarea id="manual-caption" rows="2" placeholder="Nội dung video đang xem"></textarea></label>
         <label class="control"><span>NGÀY ĐĂNG · TÙY CHỌN</span><input id="manual-date" type="date" /></label>
-        <button class="button primary" type="submit">+ Ghi video và xếp hạng</button>
+        <button id="manual-submit" class="button primary" type="submit">+ Ghi video và xếp hạng</button>
       </form></details>
       <p class="field-help">Số liệu có thể được làm tròn. Chỉ số không hiển thị sẽ để trống; kết quả là Top video đã đọc, không phải toàn bộ lịch sử tài khoản.</p>
       <details class="secondary-import"><summary>Nhập dữ liệu hoặc xem mẫu</summary><div class="import-actions"><button id="import-button" class="button ghost" type="button">Nhập CSV</button><button id="sample-button" class="button ghost" type="button">Xem dữ liệu mẫu</button><input id="file-input" type="file" accept=".csv,text/csv,text/plain" hidden /></div></details>
@@ -121,6 +132,7 @@ for (const id of ['sort-within-top', 'sort-tie-breaker']) {
   const select = document.getElementById(id) as HTMLSelectElement;
   for (const option of Array.from((document.getElementById('sort') as HTMLSelectElement).options)) select.add(option.cloneNode(true) as HTMLOptionElement);
 }
+if (localStorage.getItem('ffb-lens-batch-platform') === 'tiktok') (document.getElementById('batch-platform') as HTMLSelectElement).value = 'tiktok';
 
 const el = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 let language: Language = localStorage.getItem('ffb-lens-language') === 'en' ? 'en' : 'vi';
@@ -167,22 +179,78 @@ function applyLanguage(next: Language) {
   render();
   updatePageContext();
   el('scan-status').textContent = t(scanStatus.vi, scanStatus.en);
+  renderBatchMessages();
   if (lastNotice) notice(lastNotice.vi, lastNotice.error, lastNotice.en);
 }
 let allReels: Reel[] = [];
 let visibleReels: Reel[] = [];
 let visibleScores: (number | null)[] = [];
-let activeScan: { id: string; tabId: number; pageUrl: string; platform: 'facebook' | 'tiktok'; seen: Set<string>; lastUpdate: number; ingestError: string } | null = null;
+interface ScanOutcome { ok: boolean; count: number; reason: string }
+interface ScanSession {
+  id: string;
+  tabId: number;
+  pageUrl: string;
+  platform: ScanPlatform;
+  seen: Set<string>;
+  lastUpdate: number;
+  ingestError: string;
+  finish: (result: ScanOutcome) => void;
+}
+interface BatchRun {
+  platform: ScanPlatform;
+  total: number;
+  completed: number;
+  succeeded: number;
+  failed: number;
+  stopRequested: boolean;
+  tabId: number | null;
+  navigation: AbortController | null;
+}
+let activeScan: ScanSession | null = null;
+let batchRun: BatchRun | null = null;
 let scanStarting = false;
 let scanFinalizing = false;
 let deletingAccount = false;
 let ingestQueue = Promise.resolve();
+let batchStatus = { vi: '', en: '' };
+const batchLog: Array<{ vi: string; en: string; failed: boolean }> = [];
 
 function notice(message: string, error = false, english = translateError(message, 'en')) {
   lastNotice = { vi: message, en: english, error };
   const box = el<HTMLDivElement>('notice');
   box.textContent = t(message, english);
   box.className = `notice ${error ? 'error' : 'success'}`;
+}
+
+function renderBatchMessages() {
+  el('batch-status').textContent = t(batchStatus.vi, batchStatus.en);
+  const list = el<HTMLOListElement>('batch-log');
+  list.replaceChildren();
+  for (const item of batchLog) {
+    const row = document.createElement('li');
+    row.textContent = t(item.vi, item.en);
+    if (item.failed) row.className = 'failed';
+    list.append(row);
+  }
+}
+
+function setBatchStatus(vi: string, en: string) {
+  batchStatus = { vi, en };
+  renderBatchMessages();
+}
+
+function batchAccountList(): BatchAccount[] {
+  return batchAccounts(allReels, el<HTMLSelectElement>('batch-platform').value as ScanPlatform);
+}
+
+function updateBatchCoverage() {
+  const platform = el<HTMLSelectElement>('batch-platform').value;
+  const count = batchAccountList().length;
+  el('batch-coverage').textContent = t(
+    `${count} tài khoản ${platform === 'facebook' ? 'Facebook' : 'TikTok'} có URL để quét. Mỗi lần chỉ mở một tab; hãy giữ bảng điều khiển này mở.`,
+    `${count} ${platform === 'facebook' ? 'Facebook' : 'TikTok'} accounts have scannable URLs. One tab opens at a time; keep this panel open.`
+  );
+  el<HTMLButtonElement>('batch-start').disabled = !count || !!batchRun || !!activeScan || scanStarting || scanFinalizing || deletingAccount;
 }
 
 function validPageContext(): string | null {
@@ -244,9 +312,17 @@ async function detectActiveReel() {
 }
 
 function scanButtons(running: boolean) {
-  el<HTMLButtonElement>('scan-start').disabled = running || scanFinalizing || deletingAccount;
-  el<HTMLButtonElement>('scan-stop').disabled = !running || scanFinalizing;
-  el<HTMLButtonElement>('delete-account-button').disabled = running || scanFinalizing || deletingAccount || !selectedAccountDeletion();
+  const busy = running || !!activeScan || scanStarting || scanFinalizing || !!batchRun || deletingAccount;
+  el<HTMLButtonElement>('scan-start').disabled = busy;
+  el<HTMLButtonElement>('scan-stop').disabled = !activeScan || !!batchRun || scanFinalizing;
+  el<HTMLButtonElement>('batch-stop').disabled = !batchRun || batchRun.stopRequested;
+  el<HTMLSelectElement>('batch-platform').disabled = !!batchRun;
+  el<HTMLSelectElement>('scan-steps').disabled = busy;
+  el<HTMLButtonElement>('delete-account-button').disabled = busy || !selectedAccountDeletion();
+  el<HTMLButtonElement>('import-button').disabled = busy;
+  el<HTMLButtonElement>('sample-button').disabled = busy;
+  el<HTMLButtonElement>('manual-submit').disabled = busy;
+  updateBatchCoverage();
 }
 
 async function reloadAndWait(tabId: number): Promise<void> {
@@ -269,8 +345,66 @@ async function reloadAndWait(tabId: number): Promise<void> {
   }
 }
 
+async function navigateAndWait(tabId: number, url: string, signal: AbortSignal): Promise<void> {
+  if (!chrome?.tabs) throw new Error('Không truy cập được tab vừa mở.');
+  const tabs = chrome.tabs;
+  let resolveReady!: () => void;
+  let rejectReady!: (reason: Error) => void;
+  const ready = new Promise<void>((resolve, reject) => { resolveReady = resolve; rejectReady = reject; });
+  const listener = (updatedId: number, change: { status?: string }) => {
+    if (updatedId === tabId && change.status === 'complete') resolveReady();
+  };
+  const abort = () => rejectReady(new Error('Đã dừng quét hàng loạt.'));
+  tabs.onUpdated.addListener(listener);
+  signal.addEventListener('abort', abort, { once: true });
+  const timeout = setTimeout(() => rejectReady(new Error('Tab tải quá lâu.')), 30_000);
+  try {
+    if (signal.aborted) throw new Error('Đã dừng quét hàng loạt.');
+    await tabs.update(tabId, { url });
+    await ready;
+  } finally {
+    clearTimeout(timeout);
+    tabs.onUpdated.removeListener(listener);
+    signal.removeEventListener('abort', abort);
+  }
+}
+
+async function ensureObserver(platform: ScanPlatform) {
+  if (!chrome?.scripting) throw new Error('Không thể chuẩn bị bộ đọc dữ liệu trên tab.');
+  const origin = platform === 'tiktok' ? 'https://*.tiktok.com/*' : 'https://*.facebook.com/*';
+  const observerId = platform === 'tiktok' ? 'ffb-tiktok-observer' : 'ffb-facebook-observer';
+  const registered = await chrome.scripting.getRegisteredContentScripts({ ids: [observerId] });
+  if (!registered.length) await chrome.scripting.registerContentScripts([{
+    id: observerId, js: [platform === 'tiktok' ? 'tiktok-observer.js' : 'facebook-observer.js'], matches: [origin],
+    runAt: 'document_start', world: 'MAIN', persistAcrossSessions: false
+  }]);
+}
+
+async function runInjectedScan(tabId: number, pageUrl: string, platform: ScanPlatform, maxSteps: number, signal?: AbortSignal): Promise<ScanOutcome> {
+  if (!chrome?.tabs || !chrome.scripting) throw new Error('Không thể truy cập tab cần quét.');
+  if (signal?.aborted) throw new Error('Đã dừng quét hàng loạt.');
+  await chrome.scripting.executeScript({ target: { tabId }, files: [platform === 'tiktok' ? 'tiktok-content.js' : 'content.js'] });
+  if (signal?.aborted) throw new Error('Đã dừng quét hàng loạt.');
+  let finish!: (result: ScanOutcome) => void;
+  const result = new Promise<ScanOutcome>(resolve => { finish = resolve; });
+  const scan: ScanSession = { id: crypto.randomUUID(), tabId, pageUrl, platform, seen: new Set<string>(), lastUpdate: Date.now(), ingestError: '', finish };
+  activeScan = scan;
+  scanStarting = false;
+  el<HTMLInputElement>('page-url').value = pageUrl;
+  updatePageContext();
+  setScanStatus(`Đang đọc video hiển thị và cuộn tab ${platform === 'tiktok' ? 'TikTok' : 'Facebook'}…`, `Reading visible videos and scrolling the ${platform === 'tiktok' ? 'TikTok' : 'Facebook'} tab…`);
+  scanButtons(true);
+  try { await chrome.tabs.sendMessage(tabId, { type: 'FFB_START', scanId: scan.id, maxSteps }); }
+  catch (error) {
+    if (activeScan === scan) activeScan = null;
+    await ingestQueue;
+    finish({ ok: false, count: 0, reason: error instanceof Error ? error.message : 'Không thể bắt đầu quét.' });
+  }
+  return result;
+}
+
 async function startScan() {
-  if (activeScan || scanStarting || scanFinalizing || deletingAccount) return;
+  if (activeScan || scanStarting || scanFinalizing || batchRun || deletingAccount) return;
   scanStarting = true;
   scanButtons(true);
   try {
@@ -284,29 +418,18 @@ async function startScan() {
     const origin = platform === 'tiktok' ? 'https://*.tiktok.com/*' : 'https://*.facebook.com/*';
     const granted = grantedAll || await chrome.permissions.request({ origins: [origin] });
     if (!granted) throw new Error('Chrome chưa được cấp quyền đọc tab. Bấm Quét và cho phép để tiếp tục.');
-    const observerId = platform === 'tiktok' ? 'ffb-tiktok-observer' : 'ffb-facebook-observer';
-    const registered = await chrome.scripting.getRegisteredContentScripts({ ids: [observerId] });
-    if (!registered.length) await chrome.scripting.registerContentScripts([{
-      id: observerId, js: [platform === 'tiktok' ? 'tiktok-observer.js' : 'facebook-observer.js'], matches: [origin],
-      runAt: 'document_start', world: 'MAIN', persistAcrossSessions: false
-    }]);
+    await ensureObserver(platform);
     setScanStatus(`Đang tải lại tab ${platform === 'tiktok' ? 'TikTok' : 'Reels'} để ghi nhận số liệu…`, `Reloading the ${platform === 'tiktok' ? 'TikTok profile' : 'Reels'} tab to capture metrics…`);
     await reloadAndWait(tab.id);
-    await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: [platform === 'tiktok' ? 'tiktok-content.js' : 'content.js'] });
-    const scan = { id: crypto.randomUUID(), tabId: tab.id, pageUrl, platform, seen: new Set<string>(), lastUpdate: Date.now(), ingestError: '' };
-    activeScan = scan;
-    scanStarting = false;
-    el<HTMLInputElement>('page-url').value = pageUrl;
-    updatePageContext();
-    setScanStatus(`Đang đọc video hiển thị và cuộn tab ${platform === 'tiktok' ? 'TikTok' : 'Facebook'}…`, `Reading visible videos and scrolling the ${platform === 'tiktok' ? 'TikTok' : 'Facebook'} tab…`);
-    await chrome.tabs.sendMessage(tab.id, { type: 'FFB_START', scanId: scan.id, maxSteps: Number(el<HTMLSelectElement>('scan-steps').value) });
+    const result = await runInjectedScan(tab.id, pageUrl, platform, Number(el<HTMLSelectElement>('scan-steps').value));
+    if (!result.ok && result.reason) setScanStatus(result.reason, translateError(result.reason, 'en'));
   } catch (error) {
     activeScan = null;
     scanStarting = false;
     scanButtons(false);
     const message = error instanceof Error ? error.message : 'Không thể bắt đầu quét.';
     setScanStatus(message, translateError(message, 'en'));
-  }
+  } finally { scanButtons(false); }
 }
 
 async function stopScan() {
@@ -314,7 +437,101 @@ async function stopScan() {
   if (!scan || typeof chrome === 'undefined' || !chrome.tabs) return;
   setScanStatus('Đang dừng sau bước cuộn hiện tại…', 'Stopping after the current scroll step…');
   try { await chrome.tabs.sendMessage(scan.tabId, { type: 'FFB_STOP', scanId: scan.id }); }
-  catch { activeScan = null; scanButtons(false); }
+  catch {
+    activeScan = null;
+    scanFinalizing = true;
+    void ingestQueue.finally(() => {
+      scanFinalizing = false;
+      scanButtons(false);
+      scan.finish({ ok: false, count: scan.seen.size, reason: 'Không thể dừng tab đang quét.' });
+    });
+    scanButtons(false);
+  }
+}
+
+async function startBatchScan() {
+  if (batchRun || activeScan || scanStarting || scanFinalizing || deletingAccount) return;
+  const platform = el<HTMLSelectElement>('batch-platform').value as ScanPlatform;
+  const accounts = batchAccountList();
+  if (!accounts.length) {
+    setBatchStatus('Chưa có tài khoản có URL hợp lệ trên nền tảng đã chọn.', 'No saved account has a valid URL on the selected platform.');
+    return;
+  }
+  if (!chrome?.tabs || !chrome.permissions || !chrome.scripting) {
+    setBatchStatus('Quét hàng loạt chỉ hoạt động trong Chrome Extension.', 'Batch scanning works only in the Chrome extension.');
+    return;
+  }
+  const tabs = chrome.tabs;
+  const run: BatchRun = { platform, total: accounts.length, completed: 0, succeeded: 0, failed: 0, stopRequested: false, tabId: null, navigation: null };
+  batchRun = run;
+  batchLog.length = 0;
+  setBatchStatus(`Chuẩn bị quét ${run.total} tài khoản ${platform === 'facebook' ? 'Facebook' : 'TikTok'}…`, `Preparing to scan ${run.total} ${platform === 'facebook' ? 'Facebook' : 'TikTok'} accounts…`);
+  scanButtons(false);
+  let setupError = '';
+  try {
+    const origin = platform === 'facebook' ? 'https://*.facebook.com/*' : 'https://*.tiktok.com/*';
+    const granted = await chrome.permissions.request({ origins: [origin] });
+    if (run.stopRequested) return;
+    if (!granted) throw new Error('Chrome chưa được cấp quyền cho nền tảng đã chọn.');
+    await ensureObserver(platform);
+    const maxSteps = Number(el<HTMLSelectElement>('scan-steps').value);
+    for (const account of accounts) {
+      if (run.stopRequested) break;
+      try {
+        setBatchStatus(`Đang quét ${run.completed + 1}/${run.total}: ${account.label}`, `Scanning ${run.completed + 1}/${run.total}: ${account.label}`);
+        const tab = await tabs.create({ active: true });
+        if (!tab.id) throw new Error('Chrome không tạo được tab quét.');
+        run.tabId = tab.id;
+        if (run.stopRequested) break;
+        run.navigation = new AbortController();
+        await navigateAndWait(tab.id, account.scanUrl, run.navigation.signal);
+        if (run.stopRequested) break;
+        const result = await runInjectedScan(tab.id, account.pageUrl, platform, maxSteps, run.navigation.signal);
+        run.completed++;
+        if (result.ok) run.succeeded++;
+        else run.failed++;
+        batchLog.push({
+          vi: `${account.label}: ${result.ok ? `đã cập nhật ${result.count} video` : `không hoàn tất (${result.reason})`}`,
+          en: `${account.label}: ${result.ok ? `updated ${result.count} videos` : `did not complete (${translateError(result.reason, 'en')})`}`,
+          failed: !result.ok
+        });
+        renderBatchMessages();
+      } catch (error) {
+        if (!run.stopRequested) {
+          const reason = error instanceof Error ? error.message : 'Không thể quét tài khoản.';
+          run.completed++;
+          run.failed++;
+          batchLog.push({ vi: `${account.label}: ${reason}`, en: `${account.label}: ${translateError(reason, 'en')}`, failed: true });
+          renderBatchMessages();
+        }
+      } finally {
+        const tabId = run.tabId;
+        run.tabId = null;
+        run.navigation = null;
+        if (tabId !== null) await tabs.remove(tabId).catch(() => {});
+        scanButtons(false);
+      }
+    }
+  } catch (error) { setupError = error instanceof Error ? error.message : 'Không thể chuẩn bị quét hàng loạt.'; }
+  finally {
+    batchRun = null;
+    scanButtons(false);
+    if (setupError) setBatchStatus(setupError, translateError(setupError, 'en'));
+    else setBatchStatus(
+      `${run.stopRequested ? 'Đã dừng' : 'Đã xong'}: ${run.completed}/${run.total} tài khoản · ${run.succeeded} thành công · ${run.failed} lỗi.`,
+      `${run.stopRequested ? 'Stopped' : 'Complete'}: ${run.completed}/${run.total} accounts · ${run.succeeded} succeeded · ${run.failed} failed.`
+    );
+  }
+}
+
+async function stopBatchScan() {
+  const run = batchRun;
+  if (!run || run.stopRequested) return;
+  run.stopRequested = true;
+  run.navigation?.abort();
+  setBatchStatus(`Đang dừng sau tài khoản hiện tại (${run.completed}/${run.total})…`, `Stopping after the current account (${run.completed}/${run.total})…`);
+  scanButtons(false);
+  if (activeScan) await stopScan();
 }
 
 function handleScanUpdate(message: ScanUpdate, sender: { tab?: { id?: number } }) {
@@ -351,7 +568,15 @@ function handleScanUpdate(message: ScanUpdate, sender: { tab?: { id?: number } }
       const detailEn = d ? ` Final step: ${d.links} candidate links, ${d.fromBrowser} videos from ${scan.platform === 'tiktok' ? 'TikTok' : 'Facebook'}; views ${d.withViews}, likes ${d.withLikes}, comments ${d.withComments}, shares ${d.withShares ?? 0}, dates ${d.withDates}.` : '';
       if (scan.ingestError) setScanStatus(scan.ingestError, translateError(scan.ingestError, 'en'));
       else setScanStatus(`${message.phase === 'error' ? 'Quét lỗi' : 'Đã quét'}: ${scan.seen.size} video nhận diện.${detailVi} ${message.reason} Kết quả chỉ phản ánh phần tab đã tải.`, `${message.phase === 'error' ? 'Scan failed' : 'Scan complete'}: ${scan.seen.size} videos found.${detailEn} ${translateError(message.reason, 'en')} Results cover only content loaded in the tab.`);
-    }).finally(() => { scanFinalizing = false; scanButtons(false); });
+    }).catch(error => {
+      scan.ingestError = error instanceof Error ? error.message : 'Không lưu được kết quả quét.';
+      setScanStatus(scan.ingestError, translateError(scan.ingestError, 'en'));
+    })
+      .finally(() => {
+        scanFinalizing = false;
+        scanButtons(false);
+        scan.finish({ ok: message.phase === 'done' && scan.seen.size > 0 && !scan.ingestError, count: scan.seen.size, reason: scan.ingestError || message.reason });
+      });
   }
 }
 
@@ -418,6 +643,7 @@ function refreshFilterOptions() {
   });
   populateFilter('page-filter', distinctAccountLabels([...pages]).sort((a, b) => a[1].localeCompare(b[1], language)), t('Tất cả tài khoản', 'All accounts'));
   populateFilter('source-filter', [...sources].sort((a, b) => a.localeCompare(b, language)).map(source => [source, sourceLabel(source)]), t('Tất cả nguồn', 'All sources'));
+  updateBatchCoverage();
 }
 
 function selectedAccountDeletion(): { key: string; label: string; count: number } | null {
@@ -468,7 +694,7 @@ function render() {
   el<HTMLButtonElement>('csv-button').disabled = !visibleReels.length;
   el<HTMLButtonElement>('xlsx-button').disabled = !visibleReels.length;
   const deletion = selectedAccountDeletion();
-  el<HTMLButtonElement>('delete-account-button').disabled = !deletion || !!activeScan || scanStarting || scanFinalizing || deletingAccount;
+  el<HTMLButtonElement>('delete-account-button').disabled = !deletion || !!activeScan || scanStarting || scanFinalizing || !!batchRun || deletingAccount;
   el('delete-scope').textContent = deletion
     ? t(`Sẽ xóa ${numberFormat.format(deletion.count)} video đã lưu của ${deletion.label}, kể cả video ngoài bộ lọc hiện tại.`, `Deletes ${numberFormat.format(deletion.count)} saved videos for ${deletion.label}, including videos outside the current filters.`)
     : t('Chọn một ACCOUNT để xóa riêng dữ liệu của tài khoản đó.', 'Select an ACCOUNT to delete only that account’s data.');
@@ -508,6 +734,7 @@ function render() {
 }
 
 async function handleFile(file: File) {
+  if (batchRun || activeScan || scanStarting || scanFinalizing || deletingAccount) return;
   if (file.size > 20 * 1024 * 1024) { notice('CSV vượt giới hạn 20 MB.', true); return; }
   const context = validPageContext();
   if (context === null) { notice('URL tài khoản phải thuộc Facebook hoặc TikTok và dùng http/https.', true); return; }
@@ -539,8 +766,15 @@ el<HTMLButtonElement>('detect-page').addEventListener('click', () => void detect
 el<HTMLButtonElement>('detect-reel').addEventListener('click', () => void detectActiveReel());
 el<HTMLButtonElement>('scan-start').addEventListener('click', () => void startScan());
 el<HTMLButtonElement>('scan-stop').addEventListener('click', () => void stopScan());
+el<HTMLSelectElement>('batch-platform').addEventListener('change', () => {
+  localStorage.setItem('ffb-lens-batch-platform', el<HTMLSelectElement>('batch-platform').value);
+  updateBatchCoverage();
+});
+el<HTMLButtonElement>('batch-start').addEventListener('click', () => void startBatchScan());
+el<HTMLButtonElement>('batch-stop').addEventListener('click', () => void stopBatchScan());
 el<HTMLFormElement>('manual-form').addEventListener('submit', async event => {
   event.preventDefault();
+  if (batchRun || activeScan || scanStarting || scanFinalizing || deletingAccount) return;
   try {
     const batch = manualPageBatch({
       pageUrl: el<HTMLInputElement>('page-url').value,
@@ -587,7 +821,7 @@ el<HTMLButtonElement>('csv-button').addEventListener('click', () => download('ff
 el<HTMLButtonElement>('xlsx-button').addEventListener('click', () => download('ffb-lens-reels.xlsx', new Blob([toXlsx(visibleReels, visibleScores) as BlobPart], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' })));
 el<HTMLButtonElement>('delete-account-button').addEventListener('click', async () => {
   const deletion = selectedAccountDeletion();
-  if (!deletion || activeScan || scanStarting || scanFinalizing || deletingAccount) return;
+  if (!deletion || activeScan || scanStarting || scanFinalizing || batchRun || deletingAccount) return;
   if (!window.confirm(t(`Xóa ${deletion.count} video đã lưu của ${deletion.label}?`, `Delete ${deletion.count} saved videos for ${deletion.label}?`))) return;
   deletingAccount = true;
   scanButtons(false);
@@ -605,12 +839,20 @@ el<HTMLButtonElement>('delete-account-button').addEventListener('click', async (
 });
 
 if (typeof chrome !== 'undefined' && chrome.runtime) chrome.runtime.onMessage.addListener(handleScanUpdate);
+window.addEventListener('pagehide', () => {
+  if (batchRun?.tabId != null && chrome?.tabs) void chrome.tabs.remove(batchRun.tabId).catch(() => {});
+});
 setInterval(() => {
-  if (activeScan && Date.now() - activeScan.lastUpdate > 12_000) {
+  if (activeScan && Date.now() - activeScan.lastUpdate > 25_000) {
+    const scan = activeScan;
     activeScan = null;
     scanFinalizing = true;
     scanButtons(false);
-    void ingestQueue.finally(() => { scanFinalizing = false; scanButtons(false); });
+    void ingestQueue.finally(() => {
+      scanFinalizing = false;
+      scanButtons(false);
+      scan.finish({ ok: false, count: scan.seen.size, reason: 'Mất kết nối với tab đang quét.' });
+    });
     setScanStatus('Mất kết nối với tab Reels. Có thể tab đã tải lại hoặc chuyển trang; các Reel đã đọc vẫn được lưu.', 'Lost connection to the Reels tab. The tab may have reloaded or navigated away; Reels already read are still saved.');
   }
 }, 5_000);

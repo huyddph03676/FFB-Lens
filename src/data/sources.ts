@@ -2,7 +2,7 @@ import type { Reel } from '../types';
 import { importCsv } from './csv';
 import { writeReels } from './db';
 import { dedupe } from './engine';
-import { normalizeDate, normalizePageUrl, normalizeUrl } from './normalize';
+import { normalizeDate, normalizePageUrl, normalizeUrl, reelIdentity } from './normalize';
 import type { VisibleReel } from '../facebook/extract';
 import { isDisplayAccountName, mostCommonAccountName } from '../facebook/name';
 import { tiktokProfileContext, tiktokVideoFromUrl } from '../tiktok/context';
@@ -134,6 +134,19 @@ export async function ingestSourceBatch(
   const validated = batch.reels.map(reel => validateRecord(reel, batch.viewsMetric));
   const merged = dedupe([...existing, ...validated]);
   if (batch.adapterId === 'facebook_visible_tab' || batch.adapterId === 'tiktok_visible_tab') {
+    const byId = new Map(merged.map(reel => [reelIdentity(reel), reel]));
+    const byUrl = new Map(merged.map(reel => [normalizeUrl(reel.reel_url), reel]));
+    for (const fresh of validated) {
+      const saved = byId.get(reelIdentity(fresh)) || byUrl.get(normalizeUrl(fresh.reel_url));
+      if (!saved || fresh.collected_at < saved.collected_at) continue;
+      for (const key of ['views', 'likes', 'comments', 'shares'] as const) {
+        if (fresh[key] !== null) saved[key] = fresh[key];
+      }
+      if (fresh.published_at) saved.published_at = fresh.published_at;
+      if (fresh.caption) saved.caption = fresh.caption;
+      if (fresh.collected_at > saved.collected_at) saved.collected_at = fresh.collected_at;
+      saved.source = fresh.source;
+    }
     const named = validated.find(reel => isDisplayAccountName(reel.page_name, reel.page_url));
     if (named) {
       for (const reel of merged) {

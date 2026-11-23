@@ -64,6 +64,15 @@ describe('browser visible Reel source', () => {
     expect(result.reels.find(reel => reel.reel_url.endsWith('/333'))?.page_name).toBe('Profile 123');
     expect(persisted).toEqual(result.reels);
   });
+  it('uses newly scanned metrics for an existing video while retaining fields missing from the new response', async () => {
+    const old = { ...base, reel_id: '123', reel_url: 'https://facebook.com/reel/123', views: 1200, likes: 100, comments: 15 };
+    const batch = browserVisibleBatch('https://facebook.com/page/reels/', [{
+      reel_id: '123', reel_url: 'https://facebook.com/reel/123', caption: '',
+      views: 1100, likes: 80, comments: null, shares: null, published_at: null
+    }], '2026-11-23T00:00:00.000Z');
+    const result = await ingestSourceBatch([old], batch, async () => {});
+    expect(result.reels[0]).toMatchObject({ views: 1100, likes: 80, comments: 15, collected_at: '2026-11-23T00:00:00.000Z' });
+  });
 });
 
 describe('CSV import and export', () => {
