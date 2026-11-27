@@ -33,4 +33,16 @@ describe('batch scan account selection', () => {
       { key: 'url:https://tiktok.com/@minhtrong230901', pageUrl: 'https://tiktok.com/@minhtrong230901', scanUrl: 'https://www.tiktok.com/@minhtrong230901', label: '@minhtrong230901' }
     ]);
   });
+
+  it('scans only accounts in the selected group and platform', () => {
+    const reels = [
+      { ...base, page_name: 'Facebook A', page_url: 'https://facebook.com/page-a' },
+      { ...base, page_name: 'Facebook B', page_url: 'https://facebook.com/page-b' },
+      { ...base, page_name: 'TikTok A', page_url: 'https://tiktok.com/@creator' }
+    ];
+    const group = new Set(['url:https://facebook.com/page-b', 'url:https://tiktok.com/@creator']);
+    expect(batchAccounts(reels, 'facebook', group).map(account => account.label)).toEqual(['Facebook B']);
+    expect(batchAccounts(reels, 'tiktok', group).map(account => account.label)).toEqual(['TikTok A']);
+    expect(batchAccounts(reels, 'facebook', new Set())).toEqual([]);
+  });
 });

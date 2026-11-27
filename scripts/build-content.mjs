@@ -9,7 +9,6 @@ await build({
     minify: true
   }
 });
-
 await build({
   configFile: false,
   build: {

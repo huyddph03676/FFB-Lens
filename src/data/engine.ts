@@ -96,6 +96,7 @@ export function filterReels(reels: Reel[], filters: Filters): Reel[] {
   const now = filters.now || new Date();
   const query = filters.query.trim().toLocaleLowerCase();
   return reels.filter(reel => {
+    if (filters.groupAccountKeys && !filters.groupAccountKeys.has(pageKey(reel) || '')) return false;
     if (filters.pageKey && pageKey(reel) !== filters.pageKey) return false;
     if (filters.source && reel.source !== filters.source) return false;
     if (filters.minViews !== null && (reel.views === null || reel.views < filters.minViews)) return false;

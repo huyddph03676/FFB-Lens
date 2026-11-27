@@ -1,15 +1,16 @@
 import './style.css';
 import { toCsv } from './data/csv';
 import { accountDisplayLabel, dedupe, distinctAccountLabels, filterAndRank, filterReels, outlierBaselines, pageKey, reelOutlierScore, removeAccountReels, summarize } from './data/engine';
-import { readReels, writeReels } from './data/db';
+import { readGroups, readReels, writeGroups, writeReels } from './data/db';
+import { namedGroup, renameGroup, setGroupMember, type AccountGroup } from './data/groups';
 import { browserVisibleBatch, csvFileSource, ingestSourceBatch, tiktokVisibleBatch } from './data/sources';
 import { toXlsx } from './data/xlsx';
-import { isFacebookPageHost, manualPageBatch, pageContextFromTab } from './data/manual-page';
-import { normalizeUrl } from './data/normalize';
-import { isReelsTab, type VisibleReel } from './facebook/extract';
+import { pageContextFromTab } from './data/account-context';
+import { isReelsTab, reelIdFromUrl, type VisibleReel } from './facebook/extract';
+import { readCoverFromOpenReel, type ReelCover } from './facebook/cover';
 import { facebookReelsContext } from './facebook/context';
 import { isDisplayAccountName } from './facebook/name';
-import { tiktokProfileContext, tiktokVideoFromUrl } from './tiktok/context';
+import { tiktokProfileContext } from './tiktok/context';
 import { englishUi, translateError, type Language } from './i18n';
 import type { DateRange, Filters, Reel, SortKey } from './types';
 import { activeBrowserTab, readableActiveTab } from './browser/active-tab';
@@ -29,7 +30,7 @@ declare const chrome: {
     };
   };
   scripting?: {
-    executeScript(options: { target: { tabId: number }; files: string[] }): Promise<unknown>;
+    executeScript(options: { target: { tabId: number }; files: string[] } | { target: { tabId: number }; func: typeof readCoverFromOpenReel }): Promise<Array<{ result?: ReelCover | null }>>;
     getRegisteredContentScripts(options: { ids: string[] }): Promise<Array<{ id: string }>>;
     registerContentScripts(scripts: Array<{ id: string; js: string[]; matches: string[]; runAt: 'document_start'; world: 'MAIN'; persistAcrossSessions: boolean }>): Promise<void>;
   };
@@ -50,7 +51,7 @@ interface ScanUpdate {
 const app = document.querySelector<HTMLDivElement>('#app')!;
 app.innerHTML = `
   <header class="masthead">
-    <div class="brand"><div class="brand-mark">◈</div><div><strong>FFB Lens</strong><span>VIDEO ANALYZER</span></div></div>
+    <div class="brand"><div class="brand-mark">◈</div><div><strong>FFB Lens</strong><span>REELS &amp; VIDEOS ANALYZER</span></div></div>
     <div class="masthead-actions"><label class="language-control" for="language-select"><span>Ngôn ngữ</span><select id="language-select" aria-label="Ngôn ngữ"><option value="vi">Tiếng Việt</option><option value="en">English</option></select></label><div class="local-badge"><span class="dot"></span> Dữ liệu trên máy</div></div>
   </header>
   <main>
@@ -60,35 +61,52 @@ app.innerHTML = `
       <p>Mở mục Reels Facebook hoặc hồ sơ TikTok, bấm Quét để cuộn và xếp hạng video đã tải.</p>
     </section>
     <section class="import-card page-workspace">
-      <div class="section-head"><div><div class="eyebrow">01 / TÀI KHOẢN ĐANG XEM</div><h2>Quét video</h2></div><div class="step-icon">↗</div></div>
+      <details class="section-panel disclosure" data-panel="workspace" open>
+      <summary class="section-head"><div><div class="eyebrow">01 / TÀI KHOẢN ĐANG XEM</div><h2>Quét video</h2></div></summary>
       <label class="field-label" for="page-url">URL tài khoản Facebook hoặc TikTok</label>
       <input id="page-url" type="url" placeholder="https://www.tiktok.com/@username" spellcheck="false" />
       <div class="page-actions"><button id="detect-page" class="button ghost" type="button">Nhận tài khoản từ tab</button><a id="open-page" class="button ghost" target="_blank" rel="noopener noreferrer" hidden>Mở mục Reels ↗</a></div>
       <p id="page-status" class="field-help">Mở mục Reels Facebook hoặc hồ sơ TikTok rồi bấm biểu tượng FFB Lens.</p>
       <div class="scan-controls"><label class="control"><span>GIỚI HẠN LẦN CUỘN</span><select id="scan-steps"><option value="10">10 lần</option><option value="30" selected>30 lần</option><option value="60">60 lần</option><option value="100">100 lần</option></select></label><button id="scan-start" class="button primary" type="button">Quét video trên tab</button><button id="scan-stop" class="button ghost" type="button" disabled>Dừng</button></div>
       <div id="scan-status" class="scan-status" role="status" aria-live="polite">Chưa quét. Chrome sẽ hỏi quyền đọc Facebook hoặc TikTok khi bạn bấm Quét lần đầu.</div>
-      <div class="batch-scan">
-        <div class="batch-heading"><strong>Quét lại danh sách tài khoản</strong><span>Quét lần lượt các tài khoản đã lưu trên nền tảng bạn chọn.</span></div>
-        <div class="batch-controls"><label class="control"><span>NỀN TẢNG</span><select id="batch-platform"><option value="facebook">Facebook</option><option value="tiktok">TikTok</option></select></label><button id="batch-start" class="button ghost" type="button">Quét tất cả</button><button id="batch-stop" class="button ghost" type="button" disabled>Dừng</button></div>
+      <details class="cover-card disclosure" data-panel="cover">
+        <summary>Ảnh bìa Reel đang mở</summary>
+        <p>Đang xem một Reel Facebook? Lấy URL ảnh bìa được tải trên tab đó.</p>
+        <button id="cover-get" class="button ghost" type="button">Lấy link ảnh bìa từ tab</button>
+        <div id="cover-result" hidden>
+          <label class="control" for="cover-url"><span>LINK ẢNH BÌA</span><input id="cover-url" type="url" readonly /></label>
+          <div class="cover-actions"><button id="cover-copy" class="button ghost" type="button">Sao chép link</button><a id="cover-open" class="button ghost" target="_blank" rel="noopener noreferrer">Mở ảnh ↗</a></div>
+        </div>
+        <p id="cover-status" class="field-help" role="status" aria-live="polite"></p>
+      </details>
+      <details class="batch-scan disclosure" data-panel="batch">
+        <summary>Quét lại danh sách tài khoản</summary>
+        <p class="batch-description">Quét lần lượt các tài khoản đã lưu trên nền tảng bạn chọn.</p>
+        <div class="batch-controls"><label class="control"><span>NỀN TẢNG</span><select id="batch-platform"><option value="facebook">Facebook</option><option value="tiktok">TikTok</option></select></label><label class="control batch-group-control"><span>NHÓM</span><select id="batch-group"><option value="">Tất cả nhóm</option></select></label><button id="batch-start" class="button ghost" type="button">Quét tất cả</button><button id="batch-stop" class="button ghost" type="button" disabled>Dừng</button></div>
         <p id="batch-coverage" class="field-help"></p>
         <div id="batch-status" class="batch-status" role="status" aria-live="polite"></div>
         <ol id="batch-log" class="batch-log"></ol>
-      </div>
-      <details class="secondary-import"><summary>Ghi một video thủ công</summary><form id="manual-form" class="manual-form">
-        <label class="field-label" for="manual-url">URL video <span>· bắt buộc</span></label>
-        <input id="manual-url" type="url" placeholder="https://www.facebook.com/reel/123456…" required spellcheck="false" />
-        <button id="detect-reel" class="button ghost" type="button">Lấy URL video từ tab đang mở</button>
-        <div class="manual-metrics"><label class="control"><span>LƯỢT XEM</span><input id="manual-views" inputmode="decimal" placeholder="1.2M" /></label><label class="control"><span>LƯỢT THÍCH</span><input id="manual-likes" inputmode="decimal" placeholder="Tùy chọn" /></label><label class="control"><span>BÌNH LUẬN</span><input id="manual-comments" inputmode="decimal" placeholder="Tùy chọn" /></label><label class="control"><span>CHIA SẺ</span><input id="manual-shares" inputmode="decimal" placeholder="Tùy chọn" /></label></div>
-        <label class="control"><span>CAPTION · TÙY CHỌN</span><textarea id="manual-caption" rows="2" placeholder="Nội dung video đang xem"></textarea></label>
-        <label class="control"><span>NGÀY ĐĂNG · TÙY CHỌN</span><input id="manual-date" type="date" /></label>
-        <button id="manual-submit" class="button primary" type="submit">+ Ghi video và xếp hạng</button>
-      </form></details>
+      </details>
+      <details class="account-groups disclosure" data-panel="groups">
+        <summary>Nhóm tài khoản</summary>
+        <p class="group-help">Tạo nhóm để gom các tài khoản đã lưu. Một tài khoản có thể thuộc nhiều nhóm.</p>
+        <form id="group-create-form" class="group-create"><label class="control"><span>TÊN NHÓM MỚI</span><input id="group-name" maxlength="60" placeholder="Ví dụ: Đối thủ" required /></label><button id="group-create" class="button ghost" type="submit">Tạo nhóm</button></form>
+        <div id="group-manage" hidden>
+          <label class="control"><span>CHỌN NHÓM</span><select id="group-manage-select"><option value="">Chọn nhóm</option></select></label>
+          <div class="group-actions"><button id="group-rename" class="button ghost" type="button">Đổi tên</button><button id="group-delete" class="button ghost" type="button">Xóa nhóm</button></div>
+          <div class="group-add"><label class="control"><span>THÊM TÀI KHOẢN</span><select id="group-account-select"><option value="">Chọn tài khoản</option></select></label><button id="group-add" class="button ghost" type="button">Thêm</button></div>
+          <ul id="group-members" class="group-members"></ul>
+        </div>
+        <p id="group-status" class="field-help" role="status" aria-live="polite"></p>
+      </details>
       <p class="field-help">Số liệu có thể được làm tròn. Chỉ số không hiển thị sẽ để trống; kết quả là Top video đã đọc, không phải toàn bộ lịch sử tài khoản.</p>
-      <details class="secondary-import"><summary>Nhập dữ liệu hoặc xem mẫu</summary><div class="import-actions"><button id="import-button" class="button ghost" type="button">Nhập CSV</button><button id="sample-button" class="button ghost" type="button">Xem dữ liệu mẫu</button><input id="file-input" type="file" accept=".csv,text/csv,text/plain" hidden /></div></details>
+      <details class="secondary-import disclosure" data-panel="import"><summary>Nhập dữ liệu hoặc xem mẫu</summary><div class="import-actions"><button id="import-button" class="button ghost" type="button">Nhập CSV</button><button id="sample-button" class="button ghost" type="button">Xem dữ liệu mẫu</button><input id="file-input" type="file" accept=".csv,text/csv,text/plain" hidden /></div></details>
       <div id="notice" class="notice" role="status" aria-live="polite"></div>
+      </details>
     </section>
     <section class="insights" aria-label="Tổng quan">
-      <div class="section-head compact"><div><div class="eyebrow">02 / TỔNG QUAN</div><h2>Tập dữ liệu hiện tại</h2></div></div>
+      <details class="section-panel disclosure" data-panel="insights" open>
+      <summary class="section-head compact"><div><div class="eyebrow">02 / TỔNG QUAN</div><h2>Tập dữ liệu hiện tại</h2></div></summary>
       <div class="stats-grid">
         <div class="stat"><span>VIDEOS</span><strong id="stat-count">—</strong><small>Sau bộ lọc</small></div>
         <div class="stat"><span>TỔNG LƯỢT XEM</span><strong id="stat-views">—</strong><small>Có dữ liệu views</small></div>
@@ -98,10 +116,12 @@ app.innerHTML = `
         <div class="stat"><span>CÓ NGÀY ĐĂNG</span><strong id="stat-dates">—</strong><small id="stat-date-coverage">—</small></div>
       </div>
       <div id="highlight" class="highlight" hidden><div><span>VIDEO NỔI BẬT NHẤT THEO VIEWS</span><strong id="highlight-title"></strong></div><a id="highlight-link" target="_blank" rel="noopener noreferrer">Mở video ↗</a></div>
+      </details>
     </section>
     <section class="results">
-      <div class="section-head"><div><div class="eyebrow">03 / BẢNG XẾP HẠNG</div><h2>Danh sách video</h2></div><span id="result-count" class="result-count">0 kết quả</span></div>
-      <div class="scope-note">Xếp hạng phản ánh video đã quét, ghi hoặc nhập. Phạm vi quét có giới hạn và có thể thiếu video hoặc chỉ số.</div>
+      <details class="section-panel disclosure" data-panel="results" open>
+      <summary class="section-head"><div><div class="eyebrow">03 / BẢNG XẾP HẠNG</div><h2>Danh sách video</h2></div><span id="result-count" class="result-count">0 kết quả</span></summary>
+      <div class="scope-note">Xếp hạng phản ánh video đã quét hoặc nhập. Phạm vi quét có giới hạn và có thể thiếu video hoặc chỉ số.</div>
       <div class="filter-grid">
         <label class="control wide"><span>TÌM KIẾM</span><input id="query" type="search" placeholder="Caption, Page, URL..." /></label>
         <label class="control"><span>CHỌN TOP THEO</span><select id="sort"><option value="views">Nhiều lượt xem</option><option value="likes">Nhiều lượt thích</option><option value="comments">Nhiều bình luận</option><option value="shares">Nhiều chia sẻ</option><option value="newest">Mới nhất</option><option value="oldest">Cũ nhất</option></select></label>
@@ -114,16 +134,21 @@ app.innerHTML = `
         <p class="field-help">Bước 1: lấy Top theo tiêu chí đầu. Bước 2: xếp lại chỉ các video trong Top. Tiêu chí phá hòa chỉ dùng khi giá trị bước 2 bằng nhau.</p>
       </div>
       <div id="date-controls" class="date-controls" hidden><label>Từ ngày<input id="from" type="date" /></label><label>Đến ngày<input id="to" type="date" /></label></div>
+      <details class="filter-disclosure disclosure" data-panel="advanced-filters" open>
+      <summary>Bộ lọc nâng cao <span id="advanced-active" class="filter-active" hidden></span></summary>
       <div class="advanced-filters">
+        <label class="control"><span>NHÓM TÀI KHOẢN</span><select id="group-filter"><option value="">Tất cả nhóm</option></select></label>
         <label class="control"><span>TÀI KHOẢN</span><select id="page-filter"><option value="">Tất cả tài khoản</option></select></label>
         <label class="control"><span>NGUỒN DỮ LIỆU</span><select id="source-filter"><option value="">Tất cả nguồn</option></select></label>
         <label class="control"><span>VIEWS TỐI THIỂU</span><input id="min-views" type="number" min="0" step="1" placeholder="Không giới hạn" /></label>
       </div>
+      </details>
       <div id="scope-detail" class="scope-detail"></div>
       <div class="baseline-note">Outlier = views ÷ trung vị views của cùng tài khoản trong kỳ đã chọn. Cần ít nhất 5 video có views và trung vị &gt; 0. Tìm kiếm, nguồn, ngưỡng views và Top không đổi nhóm so sánh.</div>
-      <div class="toolbar"><span id="data-count">0 video đã lưu</span><div><button id="csv-button" class="text-button" disabled>↓ CSV</button><button id="xlsx-button" class="text-button" disabled>↓ XLSX</button><button id="delete-account-button" class="text-button danger" disabled>Xóa dữ liệu tài khoản</button></div></div>
-      <p id="delete-scope" class="field-help">Chọn một ACCOUNT để xóa riêng dữ liệu của tài khoản đó.</p>
+      <div class="toolbar"><span id="data-count">0 video đã lưu</span><div><button id="csv-button" class="text-button" disabled>↓ CSV</button><button id="xlsx-button" class="text-button" disabled>↓ XLSX</button><button id="delete-account-button" class="text-button danger" disabled>Xóa video của tài khoản</button></div></div>
+      <p id="delete-scope" class="field-help">Chọn một tài khoản để xóa riêng video của tài khoản đó.</p>
       <div id="list" class="reel-list"></div>
+      </details>
     </section>
     <footer>FFB LENS <span>·</span> LOCAL FIRST <span>·</span> <a id="privacy-link" href="./privacy.html" target="_blank" rel="noopener noreferrer">QUYỀN RIÊNG TƯ</a></footer>
   </main>`;
@@ -131,6 +156,12 @@ app.innerHTML = `
 for (const id of ['sort-within-top', 'sort-tie-breaker']) {
   const select = document.getElementById(id) as HTMLSelectElement;
   for (const option of Array.from((document.getElementById('sort') as HTMLSelectElement).options)) select.add(option.cloneNode(true) as HTMLOptionElement);
+}
+for (const panel of Array.from(app.querySelectorAll<HTMLDetailsElement>('details[data-panel]'))) {
+  const key = `ffb-lens-panel-${panel.dataset.panel}`;
+  const saved = localStorage.getItem(key);
+  if (saved !== null) panel.open = saved === 'open';
+  panel.addEventListener('toggle', () => localStorage.setItem(key, panel.open ? 'open' : 'closed'));
 }
 if (localStorage.getItem('ffb-lens-batch-platform') === 'tiktok') (document.getElementById('batch-platform') as HTMLSelectElement).value = 'tiktok';
 
@@ -179,10 +210,15 @@ function applyLanguage(next: Language) {
   render();
   updatePageContext();
   el('scan-status').textContent = t(scanStatus.vi, scanStatus.en);
+  el('cover-status').textContent = t(coverStatus.vi, coverStatus.en);
+  el('group-status').textContent = t(groupStatus.vi, groupStatus.en);
   renderBatchMessages();
   if (lastNotice) notice(lastNotice.vi, lastNotice.error, lastNotice.en);
 }
 let allReels: Reel[] = [];
+let accountGroups: AccountGroup[] = [];
+let groupBusy = false;
+let groupStatus = { vi: '', en: '' };
 let visibleReels: Reel[] = [];
 let visibleScores: (number | null)[] = [];
 interface ScanOutcome { ok: boolean; count: number; reason: string }
@@ -213,6 +249,8 @@ let scanFinalizing = false;
 let deletingAccount = false;
 let ingestQueue = Promise.resolve();
 let batchStatus = { vi: '', en: '' };
+let coverStatus = { vi: '', en: '' };
+let coverBusy = false;
 const batchLog: Array<{ vi: string; en: string; failed: boolean }> = [];
 
 function notice(message: string, error = false, english = translateError(message, 'en')) {
@@ -220,6 +258,11 @@ function notice(message: string, error = false, english = translateError(message
   const box = el<HTMLDivElement>('notice');
   box.textContent = t(message, english);
   box.className = `notice ${error ? 'error' : 'success'}`;
+}
+
+function setCoverStatus(vi: string, en: string) {
+  coverStatus = { vi, en };
+  el('cover-status').textContent = t(vi, en);
 }
 
 function renderBatchMessages() {
@@ -240,7 +283,8 @@ function setBatchStatus(vi: string, en: string) {
 }
 
 function batchAccountList(): BatchAccount[] {
-  return batchAccounts(allReels, el<HTMLSelectElement>('batch-platform').value as ScanPlatform);
+  const selected = accountGroups.find(group => group.id === el<HTMLSelectElement>('batch-group').value);
+  return batchAccounts(allReels, el<HTMLSelectElement>('batch-platform').value as ScanPlatform, selected ? new Set(selected.accountKeys) : undefined);
 }
 
 function updateBatchCoverage() {
@@ -250,7 +294,7 @@ function updateBatchCoverage() {
     `${count} tài khoản ${platform === 'facebook' ? 'Facebook' : 'TikTok'} có URL để quét. Mỗi lần chỉ mở một tab; hãy giữ bảng điều khiển này mở.`,
     `${count} ${platform === 'facebook' ? 'Facebook' : 'TikTok'} accounts have scannable URLs. One tab opens at a time; keep this panel open.`
   );
-  el<HTMLButtonElement>('batch-start').disabled = !count || !!batchRun || !!activeScan || scanStarting || scanFinalizing || deletingAccount;
+  el<HTMLButtonElement>('batch-start').disabled = !count || !!batchRun || !!activeScan || scanStarting || scanFinalizing || deletingAccount || coverBusy || groupBusy;
 }
 
 function validPageContext(): string | null {
@@ -299,30 +343,64 @@ async function detectActivePage(silent = false) {
   } catch (error) { if (!silent) notice(error instanceof Error ? error.message : 'Không thể nhận diện Page.', true); }
 }
 
-async function detectActiveReel() {
+async function getOpenReelCover() {
+  if (coverBusy || batchRun || activeScan || scanStarting || scanFinalizing) return;
+  coverBusy = true;
+  el('cover-result').hidden = true;
+  el<HTMLInputElement>('cover-url').value = '';
+  setCoverStatus('Đang tìm ảnh bìa trên Reel đang mở…', 'Finding the cover image on the open Reel…');
+  scanButtons(false);
   try {
-    if (typeof chrome === 'undefined' || !chrome.tabs) throw new Error('Chức năng này chỉ hoạt động trong Chrome Extension.');
-    const { tab } = await readableActiveTab(chrome.tabs, chrome.permissions);
-    const url = normalizeUrl(tab?.url || '');
-    const facebookVideo = !!url && isFacebookPageHost(new URL(url).hostname) && /^\/(?:reel|reels|videos)\/\d+\/?$/i.test(new URL(url).pathname);
-    if (!url || (!facebookVideo && !tiktokVideoFromUrl(url))) throw new Error('Tab đang mở chưa phải URL video Facebook hoặc TikTok.');
-    el<HTMLInputElement>('manual-url').value = url;
-    notice('Đã lấy URL video. Hãy nhập số liệu bạn nhìn thấy rồi bấm Ghi video.', false, 'Video URL loaded. Enter the metrics you can see, then save the video.');
-  } catch (error) { notice(error instanceof Error ? error.message : 'Không thể nhận diện Reel.', true); }
+    if (typeof chrome === 'undefined' || !chrome.tabs || !chrome.scripting || !chrome.permissions) throw new Error('Tính năng này chỉ hoạt động trong Chrome Extension.');
+    const { tab, grantedAll } = await readableActiveTab(chrome.tabs, chrome.permissions);
+    const reelId = reelIdFromUrl(tab.url || '');
+    if (!tab.id || !reelId) throw new Error('Hãy mở một Reel Facebook rồi bấm lại nút lấy ảnh bìa.');
+    const granted = grantedAll || await chrome.permissions.request({ origins: ['https://*.facebook.com/*'] });
+    if (!granted) throw new Error('Chrome chưa được cấp quyền đọc tab Facebook.');
+    const [injection] = await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: readCoverFromOpenReel });
+    const cover = injection?.result;
+    if (!cover || cover.reelId !== reelId) throw new Error('Không tìm thấy ảnh bìa của Reel đang mở. Hãy đợi Reel tải xong rồi thử lại.');
+    const url = new URL(cover.url);
+    if (url.protocol !== 'https:' && url.protocol !== 'http:') throw new Error('URL ảnh bìa không hợp lệ.');
+    el<HTMLInputElement>('cover-url').value = url.href;
+    el<HTMLAnchorElement>('cover-open').href = url.href;
+    el('cover-result').hidden = false;
+    if (cover.source === 'metadata') setCoverStatus('Đã lấy ảnh preview của trang. Hãy mở ảnh để kiểm tra, nhất là khi vừa chuyển sang Reel khác.', 'Page preview found. Open the image to verify it, especially after switching Reels.');
+    else setCoverStatus('Đã lấy link ảnh bìa. Bạn có thể sao chép hoặc mở ảnh.', 'Cover image link found. You can copy or open it.');
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'Không thể lấy link ảnh bìa.';
+    setCoverStatus(message, translateError(message, 'en'));
+  } finally { coverBusy = false; scanButtons(false); }
+}
+
+async function copyCoverUrl() {
+  const input = el<HTMLInputElement>('cover-url');
+  if (!input.value) return;
+  try {
+    await navigator.clipboard.writeText(input.value);
+    setCoverStatus('Đã sao chép link ảnh bìa.', 'Cover image link copied.');
+  } catch {
+    input.focus();
+    input.select();
+    setCoverStatus('Không thể sao chép tự động. Hãy nhấn Ctrl+C để sao chép link đã chọn.', 'Could not copy automatically. Press Ctrl+C to copy the selected link.');
+  }
 }
 
 function scanButtons(running: boolean) {
-  const busy = running || !!activeScan || scanStarting || scanFinalizing || !!batchRun || deletingAccount;
+  const busy = running || !!activeScan || scanStarting || scanFinalizing || !!batchRun || deletingAccount || coverBusy || groupBusy;
   el<HTMLButtonElement>('scan-start').disabled = busy;
   el<HTMLButtonElement>('scan-stop').disabled = !activeScan || !!batchRun || scanFinalizing;
   el<HTMLButtonElement>('batch-stop').disabled = !batchRun || batchRun.stopRequested;
   el<HTMLSelectElement>('batch-platform').disabled = !!batchRun;
+  el<HTMLSelectElement>('batch-group').disabled = !!batchRun;
   el<HTMLSelectElement>('scan-steps').disabled = busy;
   el<HTMLButtonElement>('delete-account-button').disabled = busy || !selectedAccountDeletion();
   el<HTMLButtonElement>('import-button').disabled = busy;
   el<HTMLButtonElement>('sample-button').disabled = busy;
-  el<HTMLButtonElement>('manual-submit').disabled = busy;
+  el<HTMLButtonElement>('cover-get').disabled = busy;
+  for (const button of Array.from(app.querySelectorAll<HTMLButtonElement>('[data-delete-item]'))) button.disabled = busy;
   updateBatchCoverage();
+  renderGroupManager();
 }
 
 async function reloadAndWait(tabId: number): Promise<void> {
@@ -450,7 +528,7 @@ async function stopScan() {
 }
 
 async function startBatchScan() {
-  if (batchRun || activeScan || scanStarting || scanFinalizing || deletingAccount) return;
+  if (batchRun || activeScan || scanStarting || scanFinalizing || deletingAccount || groupBusy) return;
   const platform = el<HTMLSelectElement>('batch-platform').value as ScanPlatform;
   const accounts = batchAccountList();
   if (!accounts.length) {
@@ -583,9 +661,11 @@ function handleScanUpdate(message: ScanUpdate, sender: { tab?: { id?: number } }
 function currentFilters(): Filters {
   const rawMinViews = el<HTMLInputElement>('min-views').value;
   const parsedMinViews = rawMinViews === '' ? null : Number(rawMinViews);
+  const selectedGroup = accountGroups.find(group => group.id === el<HTMLSelectElement>('group-filter').value);
   return {
     query: el<HTMLInputElement>('query').value,
     pageKey: el<HTMLSelectElement>('page-filter').value,
+    groupAccountKeys: selectedGroup ? new Set(selectedGroup.accountKeys) : null,
     source: el<HTMLSelectElement>('source-filter').value,
     minViews: parsedMinViews !== null && Number.isFinite(parsedMinViews) ? Math.max(0, Math.floor(parsedMinViews)) : null,
     sort: el<HTMLSelectElement>('sort').value as SortKey,
@@ -622,6 +702,22 @@ function populateFilter(id: string, options: [string, string][], allLabel: strin
   select.value = options.some(([key]) => key === selected) ? selected : '';
 }
 
+function videoAccountOptions(): [string, string][] {
+  const pages = new Map<string, string>();
+  for (const reel of allReels) {
+    const key = pageKey(reel);
+    if (key && (!pages.has(key) || (key.startsWith('url:') && isDisplayAccountName(reel.page_name, reel.page_url) && !isDisplayAccountName(pages.get(key)!, reel.page_url)))) {
+      pages.set(key, reel.page_name || reel.page_url);
+    }
+  }
+  return distinctAccountLabels([...pages]).sort((a, b) => a[1].localeCompare(b[1], language));
+}
+
+function accountsInSelectedGroup(options: [string, string][], selectId: string): [string, string][] {
+  const group = accountGroups.find(item => item.id === el<HTMLSelectElement>(selectId).value);
+  return group ? options.filter(([key]) => group.accountKeys.includes(key)) : options;
+}
+
 function sourceLabel(source: string): string {
   if (source === 'Facebook · tab Reels') return t(source, 'Facebook · Reels tab');
   if (source === 'TikTok · hồ sơ') return t(source, 'TikTok · profile');
@@ -631,28 +727,94 @@ function sourceLabel(source: string): string {
   return source;
 }
 
-function refreshFilterOptions() {
-  const pages = new Map<string, string>();
-  const sources = new Set<string>();
-  allReels.forEach(reel => {
-    const key = pageKey(reel);
-    if (key && (!pages.has(key) || (key.startsWith('url:') && isDisplayAccountName(reel.page_name, reel.page_url) && !isDisplayAccountName(pages.get(key)!, reel.page_url)))) {
-      pages.set(key, reel.page_name || reel.page_url);
+function setGroupStatus(vi: string, en = translateError(vi, 'en')) {
+  groupStatus = { vi, en };
+  el('group-status').textContent = t(vi, en);
+}
+
+function renderGroupManager() {
+  const group = accountGroups.find(item => item.id === el<HTMLSelectElement>('group-manage-select').value);
+  el('group-manage').hidden = accountGroups.length === 0;
+  const labels = new Map(videoAccountOptions());
+  const accountOptions = [...labels].filter(([key]) => !group?.accountKeys.includes(key))
+    .sort((a, b) => a[1].localeCompare(b[1], language));
+  populateFilter('group-account-select', accountOptions, t('Chọn tài khoản', 'Choose account'));
+  const members = el<HTMLUListElement>('group-members');
+  members.replaceChildren();
+  if (group) {
+    for (const key of group.accountKeys) {
+      const row = document.createElement('li');
+      addText(row, 'span', '', labels.get(key) || key.replace(/^(?:url:|name:)/u, ''));
+      const remove = document.createElement('button');
+      remove.type = 'button';
+      remove.className = 'text-button';
+      remove.textContent = t('Bỏ', 'Remove');
+      remove.title = t('Bỏ tài khoản khỏi nhóm', 'Remove account from group');
+      remove.disabled = groupBusy || !!batchRun || deletingAccount;
+      remove.addEventListener('click', () => void updateGroups(setGroupMember(accountGroups, group.id, key, false), group.id, 'Đã bỏ tài khoản khỏi nhóm.', 'Account removed from group.'));
+      row.append(remove);
+      members.append(row);
     }
-    if (reel.source) sources.add(reel.source);
-  });
-  populateFilter('page-filter', distinctAccountLabels([...pages]).sort((a, b) => a[1].localeCompare(b[1], language)), t('Tất cả tài khoản', 'All accounts'));
+  }
+  if (group && !group.accountKeys.length) addText(members, 'li', 'group-empty', t('Nhóm chưa có tài khoản.', 'No accounts in this group yet.'));
+  const disabled = groupBusy || !!batchRun || deletingAccount;
+  el<HTMLButtonElement>('group-create').disabled = disabled;
+  el<HTMLButtonElement>('group-rename').disabled = disabled || !group;
+  el<HTMLButtonElement>('group-delete').disabled = disabled || !group;
+  el<HTMLButtonElement>('group-add').disabled = disabled || !group || !el<HTMLSelectElement>('group-account-select').value;
+  el<HTMLSelectElement>('group-manage-select').disabled = disabled;
+  el<HTMLSelectElement>('group-account-select').disabled = disabled || !group;
+}
+
+async function updateGroups(next: AccountGroup[], selectedId: string, vi: string, en: string): Promise<boolean> {
+  if (groupBusy || batchRun || deletingAccount) return false;
+  groupBusy = true;
+  scanButtons(false);
+  try {
+    await writeGroups(next);
+    accountGroups = next;
+    refreshFilterOptions();
+      el<HTMLSelectElement>('group-manage-select').value = selectedId;
+    renderGroupManager();
+    render();
+      setGroupStatus(vi, en);
+    return true;
+  } catch {
+    setGroupStatus('Không lưu được nhóm tài khoản.');
+    return false;
+  } finally {
+    groupBusy = false;
+    scanButtons(false);
+  }
+}
+
+function refreshFilterOptions() {
+  const sources = new Set<string>();
+  allReels.forEach(reel => { if (reel.source) sources.add(reel.source); });
   populateFilter('source-filter', [...sources].sort((a, b) => a.localeCompare(b, language)).map(source => [source, sourceLabel(source)]), t('Tất cả nguồn', 'All sources'));
+  const groupOptions = accountGroups.map(group => [group.id, group.name] as [string, string]).sort((a, b) => a[1].localeCompare(b[1], language));
+  populateFilter('group-filter', groupOptions, t('Tất cả nhóm', 'All groups'));
+  populateFilter('batch-group', groupOptions, t('Tất cả nhóm', 'All groups'));
+  populateFilter('group-manage-select', groupOptions, t('Chọn nhóm', 'Choose group'));
+  refreshVideoAccountFilterOptions();
+  renderGroupManager();
   updateBatchCoverage();
 }
 
-function selectedAccountDeletion(): { key: string; label: string; count: number } | null {
+function refreshVideoAccountFilterOptions() {
+  const select = el<HTMLSelectElement>('page-filter');
+  const selected = select.value;
+  populateFilter('page-filter', accountsInSelectedGroup(videoAccountOptions(), 'group-filter'), t('Tất cả tài khoản', 'All accounts'));
+  if (selected && select.value !== selected) updateUrlFromAccountFilter();
+}
+
+function selectedAccountDeletion(): { key: string; label: string; videos: number } | null {
   const select = el<HTMLSelectElement>('page-filter');
   const key = select.value;
   if (!key) return null;
-  const count = allReels.filter(reel => pageKey(reel) === key).length;
-  if (!count) return null;
-  return { key, label: (select.selectedOptions[0]?.textContent || key).replace(/\s+/gu, ' ').trim().slice(0, 240), count };
+  const videos = allReels.filter(reel => pageKey(reel) === key).length;
+  if (!videos) return null;
+  return { key, label: (select.selectedOptions[0]?.textContent || key).replace(/\s+/gu, ' ').trim().slice(0, 240), videos };
 }
 
 function addText(parent: HTMLElement, tag: string, className: string, value: string): HTMLElement {
@@ -663,8 +825,24 @@ function addText(parent: HTMLElement, tag: string, className: string, value: str
   return child;
 }
 
+function itemDeleteButton(url: string): HTMLButtonElement {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'item-delete';
+  button.dataset.deleteItem = 'video';
+  button.textContent = t('Xóa', 'Delete');
+  button.setAttribute('aria-label', t('Xóa video này', 'Delete this video'));
+  button.disabled = deletionLocked();
+  button.addEventListener('click', () => void deleteSavedItem(url));
+  return button;
+}
+
 function render() {
   const filters = currentFilters();
+  const advancedCount = Number(!!filters.pageKey) + Number(!!el<HTMLSelectElement>('group-filter').value) + Number(!!filters.source) + Number(filters.minViews !== null);
+  const advancedActive = el('advanced-active');
+  advancedActive.hidden = advancedCount === 0;
+  advancedActive.textContent = advancedCount ? t(`${advancedCount} đang áp dụng`, `${advancedCount} active`) : '';
   visibleReels = filterAndRank(allReels, filters);
   const allFiltered = filterReels(allReels, filters);
   const baselines = outlierBaselines(allReels, filters);
@@ -694,10 +872,10 @@ function render() {
   el<HTMLButtonElement>('csv-button').disabled = !visibleReels.length;
   el<HTMLButtonElement>('xlsx-button').disabled = !visibleReels.length;
   const deletion = selectedAccountDeletion();
-  el<HTMLButtonElement>('delete-account-button').disabled = !deletion || !!activeScan || scanStarting || scanFinalizing || !!batchRun || deletingAccount;
+  el<HTMLButtonElement>('delete-account-button').disabled = !deletion || !!activeScan || scanStarting || scanFinalizing || !!batchRun || deletingAccount || groupBusy;
   el('delete-scope').textContent = deletion
-    ? t(`Sẽ xóa ${numberFormat.format(deletion.count)} video đã lưu của ${deletion.label}, kể cả video ngoài bộ lọc hiện tại.`, `Deletes ${numberFormat.format(deletion.count)} saved videos for ${deletion.label}, including videos outside the current filters.`)
-    : t('Chọn một ACCOUNT để xóa riêng dữ liệu của tài khoản đó.', 'Select an ACCOUNT to delete only that account’s data.');
+    ? t(`Sẽ xóa ${numberFormat.format(deletion.videos)} video đã lưu của ${deletion.label}, kể cả video ngoài bộ lọc.`, `Deletes ${numberFormat.format(deletion.videos)} saved videos for ${deletion.label}, including videos outside filters.`)
+    : t('Chọn một tài khoản để xóa riêng video của tài khoản đó.', 'Select an account to delete only its videos.');
   const list = el<HTMLDivElement>('list');
   list.replaceChildren();
   if (!visibleReels.length) {
@@ -719,7 +897,7 @@ function render() {
     addText(identity, 'span', '', `${accountDisplayLabel(pageKey(reel) || '', reel.page_name || t('Chưa rõ Page', 'Unknown Page'))} · ${reel.published_at ? new Date(reel.published_at).toLocaleDateString(language === 'en' ? 'en-US' : 'vi-VN') : t('Chưa có ngày đăng', 'No posted date')}`);
     top.append(identity);
     const link = document.createElement('a'); link.className = 'open-link'; link.href = reel.reel_url; link.target = '_blank'; link.rel = 'noopener noreferrer'; link.textContent = '↗'; link.title = t('Mở video gốc', 'Open original video');
-    top.append(link); row.append(top);
+    top.append(link, itemDeleteButton(reel.reel_url)); row.append(top);
     const metrics = document.createElement('div'); metrics.className = 'metrics';
     const entries: [string, number | null][] = [['VIEWS', reel.views], ['LIKES', reel.likes], ['COMMENTS', reel.comments], ['SHARES', reel.shares]];
     entries.forEach(([label, value]) => { const metric = document.createElement('div'); addText(metric, 'span', '', label); addText(metric, 'strong', '', value === null ? '—' : compactFormat.format(value)); metrics.append(metric); });
@@ -763,42 +941,48 @@ el<HTMLSelectElement>('language-select').addEventListener('change', event => app
 el<HTMLInputElement>('page-url').addEventListener('input', updatePageContext);
 el<HTMLSelectElement>('page-filter').addEventListener('change', updateUrlFromAccountFilter);
 el<HTMLButtonElement>('detect-page').addEventListener('click', () => void detectActivePage());
-el<HTMLButtonElement>('detect-reel').addEventListener('click', () => void detectActiveReel());
+el<HTMLButtonElement>('cover-get').addEventListener('click', () => void getOpenReelCover());
+el<HTMLButtonElement>('cover-copy').addEventListener('click', () => void copyCoverUrl());
 el<HTMLButtonElement>('scan-start').addEventListener('click', () => void startScan());
 el<HTMLButtonElement>('scan-stop').addEventListener('click', () => void stopScan());
 el<HTMLSelectElement>('batch-platform').addEventListener('change', () => {
   localStorage.setItem('ffb-lens-batch-platform', el<HTMLSelectElement>('batch-platform').value);
   updateBatchCoverage();
 });
+el<HTMLSelectElement>('batch-group').addEventListener('change', updateBatchCoverage);
 el<HTMLButtonElement>('batch-start').addEventListener('click', () => void startBatchScan());
 el<HTMLButtonElement>('batch-stop').addEventListener('click', () => void stopBatchScan());
-el<HTMLFormElement>('manual-form').addEventListener('submit', async event => {
+el<HTMLFormElement>('group-create-form').addEventListener('submit', event => {
   event.preventDefault();
-  if (batchRun || activeScan || scanStarting || scanFinalizing || deletingAccount) return;
+  if (groupBusy || batchRun || deletingAccount) return;
+  const input = el<HTMLInputElement>('group-name');
   try {
-    const batch = manualPageBatch({
-      pageUrl: el<HTMLInputElement>('page-url').value,
-      reelUrl: el<HTMLInputElement>('manual-url').value,
-      caption: el<HTMLTextAreaElement>('manual-caption').value,
-      views: el<HTMLInputElement>('manual-views').value,
-      likes: el<HTMLInputElement>('manual-likes').value,
-      comments: el<HTMLInputElement>('manual-comments').value,
-      shares: el<HTMLInputElement>('manual-shares').value,
-      publishedAt: el<HTMLInputElement>('manual-date').value
-    });
-    const result = await ingestSourceBatch(allReels, batch);
-    allReels = result.reels;
-    refreshFilterOptions();
-    el<HTMLSelectElement>('page-filter').value = pageKey(batch.reels[0]) || '';
-    render();
-    el<HTMLFormElement>('manual-form').reset();
-    el<HTMLInputElement>('manual-url').focus();
-    notice(
-      result.newCount ? 'Đã ghi video. Bảng xếp hạng của tài khoản đã cập nhật.' : 'Video này đã có; dữ liệu được cập nhật nếu bản mới đầy đủ hơn.',
-      false,
-      result.newCount ? 'Video saved. The account rankings have been updated.' : 'This video already exists; its data was updated if the new record was more complete.'
-    );
-  } catch (error) { notice(error instanceof Error ? error.message : 'Không thể ghi Reel.', true); }
+    const id = crypto.randomUUID();
+    const next = namedGroup(accountGroups, input.value, id);
+    void updateGroups(next, id, 'Đã tạo nhóm tài khoản.', 'Account group created.').then(saved => { if (saved) input.value = ''; });
+  } catch (error) { setGroupStatus(error instanceof Error ? error.message : 'Không thể tạo nhóm.'); }
+});
+el<HTMLSelectElement>('group-manage-select').addEventListener('change', renderGroupManager);
+el<HTMLSelectElement>('group-account-select').addEventListener('change', renderGroupManager);
+el<HTMLButtonElement>('group-add').addEventListener('click', () => {
+  const groupId = el<HTMLSelectElement>('group-manage-select').value;
+  const key = el<HTMLSelectElement>('group-account-select').value;
+  if (!groupId || !key || groupBusy || batchRun || deletingAccount) return;
+  void updateGroups(setGroupMember(accountGroups, groupId, key, true), groupId, 'Đã thêm tài khoản vào nhóm.', 'Account added to group.');
+});
+el<HTMLButtonElement>('group-rename').addEventListener('click', () => {
+  const group = accountGroups.find(item => item.id === el<HTMLSelectElement>('group-manage-select').value);
+  if (!group || groupBusy || batchRun || deletingAccount) return;
+  const name = window.prompt(t('Tên nhóm mới:', 'New group name:'), group.name);
+  if (name === null) return;
+  try { void updateGroups(renameGroup(accountGroups, group.id, name), group.id, 'Đã đổi tên nhóm.', 'Group renamed.'); }
+  catch (error) { setGroupStatus(error instanceof Error ? error.message : 'Không thể đổi tên nhóm.'); }
+});
+el<HTMLButtonElement>('group-delete').addEventListener('click', () => {
+  const group = accountGroups.find(item => item.id === el<HTMLSelectElement>('group-manage-select').value);
+  if (!group || groupBusy || batchRun || deletingAccount) return;
+  if (!window.confirm(t(`Xóa nhóm “${group.name}”? Video của các tài khoản vẫn được giữ lại.`, `Delete group “${group.name}”? Account videos will remain saved.`))) return;
+  void updateGroups(accountGroups.filter(item => item.id !== group.id), '', 'Đã xóa nhóm. Video vẫn được giữ lại.', 'Group deleted. Videos remain saved.');
 });
 el<HTMLInputElement>('file-input').addEventListener('change', event => {
   const input = event.currentTarget as HTMLInputElement;
@@ -811,34 +995,59 @@ el<HTMLButtonElement>('sample-button').addEventListener('click', async () => {
 });
 ['sort', 'sort-within-top', 'sort-tie-breaker'].forEach(id => el<HTMLSelectElement>(id).addEventListener('change', () => { syncSortStages(); render(); }));
 syncSortStages();
-['query', 'range', 'top', 'from', 'to', 'page-filter', 'source-filter', 'min-views'].forEach(id => {
+['query', 'range', 'top', 'from', 'to', 'page-filter', 'group-filter', 'source-filter', 'min-views'].forEach(id => {
   el(id).addEventListener(['query', 'min-views'].includes(id) ? 'input' : 'change', () => {
+    if (id === 'group-filter') refreshVideoAccountFilterOptions();
     el('date-controls').hidden = el<HTMLSelectElement>('range').value !== 'custom';
     render();
   });
 });
 el<HTMLButtonElement>('csv-button').addEventListener('click', () => download('ffb-lens-reels.csv', new Blob([toCsv(visibleReels, visibleScores)], { type: 'text/csv;charset=utf-8' })));
 el<HTMLButtonElement>('xlsx-button').addEventListener('click', () => download('ffb-lens-reels.xlsx', new Blob([toXlsx(visibleReels, visibleScores) as BlobPart], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' })));
-el<HTMLButtonElement>('delete-account-button').addEventListener('click', async () => {
-  const deletion = selectedAccountDeletion();
-  if (!deletion || activeScan || scanStarting || scanFinalizing || batchRun || deletingAccount) return;
-  if (!window.confirm(t(`Xóa ${deletion.count} video đã lưu của ${deletion.label}?`, `Delete ${deletion.count} saved videos for ${deletion.label}?`))) return;
+function deletionLocked(): boolean {
+  return !!activeScan || scanStarting || scanFinalizing || !!batchRun || deletingAccount || groupBusy || coverBusy;
+}
+
+async function deleteAccountData(key: string, label: string) {
+  if (!key || deletionLocked()) return;
+  const count = allReels.filter(reel => pageKey(reel) === key).length;
+  if (!count || !window.confirm(t(`Xóa ${count} video đã lưu của ${label}?`, `Delete ${count} saved videos for ${label}?`))) return;
   deletingAccount = true;
   scanButtons(false);
   try {
-    const remaining = removeAccountReels(allReels, deletion.key);
+    const remaining = removeAccountReels(allReels, key);
     await writeReels(remaining);
     allReels = remaining;
     refreshFilterOptions();
-    el<HTMLSelectElement>('page-filter').value = '';
-    updateUrlFromAccountFilter();
     render();
-    notice(`Đã xóa ${deletion.count} video của ${deletion.label}.`, false, `Deleted ${deletion.count} videos for ${deletion.label}.`);
+    notice(`Đã xóa video của ${label}.`, false, `Deleted videos for ${label}.`);
   } catch { notice('Không thể xóa dữ liệu cục bộ.', true); }
   finally { deletingAccount = false; scanButtons(false); }
-});
+}
 
-if (typeof chrome !== 'undefined' && chrome.runtime) chrome.runtime.onMessage.addListener(handleScanUpdate);
+async function deleteSavedItem(url: string) {
+  if (!url || deletionLocked() || !allReels.some(reel => reel.reel_url === url)) return;
+  if (!window.confirm(t('Xóa video này khỏi dữ liệu đã lưu?', 'Delete this saved video?'))) return;
+  deletingAccount = true;
+  scanButtons(false);
+  try {
+    const remaining = allReels.filter(reel => reel.reel_url !== url);
+    await writeReels(remaining);
+    allReels = remaining;
+    refreshFilterOptions();
+    render();
+    notice('Đã xóa video.', false, 'Video deleted.');
+  } catch { notice('Không thể xóa dữ liệu cục bộ.', true); }
+  finally { deletingAccount = false; scanButtons(false); }
+}
+
+el<HTMLButtonElement>('delete-account-button').addEventListener('click', () => {
+  const deletion = selectedAccountDeletion();
+  if (deletion) void deleteAccountData(deletion.key, deletion.label);
+});
+if (typeof chrome !== 'undefined' && chrome.runtime) chrome.runtime.onMessage.addListener((message, sender) => {
+  if (message.type === 'FFB_SCAN_UPDATE') handleScanUpdate(message, sender);
+});
 window.addEventListener('pagehide', () => {
   if (batchRun?.tabId != null && chrome?.tabs) void chrome.tabs.remove(batchRun.tabId).catch(() => {});
 });
@@ -857,5 +1066,5 @@ setInterval(() => {
   }
 }, 5_000);
 
-try { allReels = dedupe(await readReels()); applyLanguage(language); void detectActivePage(true); }
+try { allReels = dedupe(await readReels()); accountGroups = await readGroups(); applyLanguage(language); void detectActivePage(true); }
 catch { applyLanguage(language); notice('Không thể mở lưu trữ cục bộ. Hãy kiểm tra quyền lưu dữ liệu của Chrome.', true); }

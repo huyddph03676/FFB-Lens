@@ -203,6 +203,15 @@ describe('ranking and analytics', () => {
     });
     expect(selected.map(reel => reel.views)).toEqual([500, 200]);
   });
+  it('filters rankings to accounts in a named group before choosing Top', () => {
+    const other = { ...base, page_url: 'https://facebook.com/other', reel_url: 'https://facebook.com/reel/999', views: 1000 };
+    const grouped = filterAndRank([...reels, other], {
+      ...filters, groupAccountKeys: new Set([pageKey(base)!]), top: 1
+    });
+    expect(grouped).toHaveLength(1);
+    expect(pageKey(grouped[0])).toBe(pageKey(base));
+    expect(filterAndRank([...reels, other], { ...filters, groupAccountKeys: new Set() })).toEqual([]);
+  });
   it('calculates stats and guards the outlier score', () => {
     const summary = summarize(reels);
     expect(summary).toMatchObject({ total: 4, withViews: 3, totalViews: 800, median: 200 });

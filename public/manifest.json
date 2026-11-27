@@ -1,9 +1,9 @@
 {
   "manifest_version": 3,
-  "name": "FFB Lens — Video Analyzer",
+  "name": "FFB Lens — Reels & Videos Analyzer",
   "short_name": "FFB Lens",
-  "version": "0.7.7",
-  "description": "Scan Facebook Reels and TikTok profile videos locally from the tab you choose.",
+  "version": "0.9.4",
+  "description": "Scan Facebook Reels and TikTok videos locally from the tab you choose.",
   "minimum_chrome_version": "114",
   "icons": { "16": "icons/icon-16.png", "48": "icons/icon-48.png", "128": "icons/icon-128.png" },
   "action": { "default_title": "Open FFB Lens" },

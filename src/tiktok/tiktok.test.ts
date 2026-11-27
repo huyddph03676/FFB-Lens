@@ -4,7 +4,7 @@ import { parseTikTokItems, parseTikTokProfileName } from './parse';
 import { normalizePageUrl, reelIdentity } from '../data/normalize';
 import { dedupe } from '../data/engine';
 import { tiktokVisibleBatch } from '../data/sources';
-import { pageContextFromTab } from '../data/manual-page';
+import { pageContextFromTab } from '../data/account-context';
 import type { Reel } from '../types';
 
 describe('TikTok profile videos', () => {

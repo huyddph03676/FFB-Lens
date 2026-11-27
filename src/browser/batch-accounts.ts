@@ -12,11 +12,12 @@ export interface BatchAccount {
   label: string;
 }
 
-export function batchAccounts(reels: Reel[], platform: ScanPlatform): BatchAccount[] {
+export function batchAccounts(reels: Reel[], platform: ScanPlatform, accountKeys?: Set<string>): BatchAccount[] {
   const accounts = new Map<string, BatchAccount>();
   for (const reel of reels) {
     const key = pageKey(reel);
     if (!key?.startsWith('url:')) continue;
+    if (accountKeys && !accountKeys.has(key)) continue;
     const pageUrl = key.slice(4);
     const context = platform === 'facebook' ? facebookReelsContext(pageUrl) : tiktokProfileContext(pageUrl);
     if (!context) continue;

@@ -19,6 +19,7 @@ export type DateRange = 'all' | '7' | '30' | '90' | 'custom';
 export interface Filters {
   query: string;
   pageKey: string;
+  groupAccountKeys?: Set<string> | null;
   source: string;
   minViews: number | null;
   sort: SortKey;
