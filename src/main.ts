@@ -303,8 +303,32 @@ function validPageContext(): string | null {
   return pageContextFromTab(raw);
 }
 
+let lastRecognizedAccountUrl = '';
+
+function resetFiltersForNewAccount() {
+  const defaults: Record<string, string> = {
+    query: '', sort: 'views', 'sort-within-top': '', 'sort-tie-breaker': '',
+    range: 'all', top: '10', from: '', to: '', 'group-filter': '',
+    'page-filter': '', 'source-filter': '', 'min-views': '', 'batch-group': ''
+  };
+  if (!Object.entries(defaults).some(([id, value]) => el<HTMLInputElement | HTMLSelectElement>(id).value !== value)) return;
+  for (const [id, value] of Object.entries(defaults)) el<HTMLInputElement | HTMLSelectElement>(id).value = value;
+  el('date-controls').hidden = true;
+  syncSortStages();
+  refreshVideoAccountFilterOptions();
+  updateBatchCoverage();
+  render();
+}
+
+function handleManualAccountUrlInput() {
+  const accountUrl = validPageContext();
+  if (accountUrl && accountUrl !== lastRecognizedAccountUrl) resetFiltersForNewAccount();
+  updatePageContext();
+}
+
 function updatePageContext() {
   const pageUrl = validPageContext();
+  if (pageUrl) lastRecognizedAccountUrl = pageUrl;
   const status = el('page-status');
   const link = el<HTMLAnchorElement>('open-page');
   if (pageUrl) {
@@ -938,7 +962,7 @@ function download(name: string, blob: Blob) {
 
 el<HTMLButtonElement>('import-button').addEventListener('click', () => el<HTMLInputElement>('file-input').click());
 el<HTMLSelectElement>('language-select').addEventListener('change', event => applyLanguage((event.currentTarget as HTMLSelectElement).value === 'en' ? 'en' : 'vi'));
-el<HTMLInputElement>('page-url').addEventListener('input', updatePageContext);
+el<HTMLInputElement>('page-url').addEventListener('input', handleManualAccountUrlInput);
 el<HTMLSelectElement>('page-filter').addEventListener('change', updateUrlFromAccountFilter);
 el<HTMLButtonElement>('detect-page').addEventListener('click', () => void detectActivePage());
 el<HTMLButtonElement>('cover-get').addEventListener('click', () => void getOpenReelCover());
