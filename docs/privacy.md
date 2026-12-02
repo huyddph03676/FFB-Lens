@@ -1,6 +1,6 @@
 # Privacy Policy — FFB Lens
 
-Updated December 1, 2026. Applies to FFB Lens extension version 0.9.5.
+Updated December 2, 2026. Applies to FFB Lens extension version 0.9.6.
 
 ## Data processed
 
