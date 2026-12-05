@@ -5,6 +5,7 @@ import { readGroups, readReels, writeGroups, writeReels } from './data/db';
 import { namedGroup, renameGroup, setGroupMember, type AccountGroup } from './data/groups';
 import { browserVisibleBatch, csvFileSource, ingestSourceBatch, tiktokVisibleBatch } from './data/sources';
 import { toXlsx } from './data/xlsx';
+import { selectExportReels, type ExportScope } from './data/export-scope';
 import { pageContextFromTab } from './data/account-context';
 import { isReelsTab, reelIdFromUrl, type VisibleReel } from './facebook/extract';
 import { readCoverFromOpenReel, type ReelCover } from './facebook/cover';
@@ -145,7 +146,15 @@ app.innerHTML = `
       </details>
       <div id="scope-detail" class="scope-detail"></div>
       <div class="baseline-note">Outlier = views ÷ trung vị views của cùng tài khoản trong kỳ đã chọn. Cần ít nhất 5 video có views và trung vị &gt; 0. Tìm kiếm, nguồn, ngưỡng views và Top không đổi nhóm so sánh.</div>
-      <div class="toolbar"><span id="data-count">0 video đã lưu</span><div><button id="csv-button" class="text-button" disabled>↓ CSV</button><button id="xlsx-button" class="text-button" disabled>↓ XLSX</button><button id="delete-account-button" class="text-button danger" disabled>Xóa video của tài khoản</button></div></div>
+      <div class="export-panel">
+        <div class="export-controls">
+          <label class="control"><span>PHẠM VI XUẤT</span><select id="export-scope"><option value="visible">Bảng hiện tại (Top)</option><option value="all">Tất cả video đã lưu</option><option value="group">Một nhóm tài khoản</option><option value="account">Một tài khoản</option></select></label>
+          <label id="export-target-control" class="control" hidden><span id="export-target-label">CHỌN NHÓM</span><select id="export-target"></select></label>
+        </div>
+        <p id="export-coverage" class="export-coverage"></p>
+        <div class="export-actions"><button id="csv-button" class="button ghost" disabled>↓ CSV</button><button id="xlsx-button" class="button ghost" disabled>↓ XLSX</button></div>
+      </div>
+      <div class="toolbar"><span id="data-count">0 video đã lưu</span><div><button id="delete-account-button" class="text-button danger" disabled>Xóa video của tài khoản</button></div></div>
       <p id="delete-scope" class="field-help">Chọn một tài khoản để xóa riêng video của tài khoản đó.</p>
       <div id="list" class="reel-list"></div>
       </details>
@@ -309,13 +318,15 @@ function resetFiltersForNewAccount() {
   const defaults: Record<string, string> = {
     query: '', sort: 'views', 'sort-within-top': '', 'sort-tie-breaker': '',
     range: 'all', top: '10', from: '', to: '', 'group-filter': '',
-    'page-filter': '', 'source-filter': '', 'min-views': '', 'batch-group': ''
+    'page-filter': '', 'source-filter': '', 'min-views': '', 'batch-group': '',
+    'export-scope': 'visible', 'export-target': ''
   };
   if (!Object.entries(defaults).some(([id, value]) => el<HTMLInputElement | HTMLSelectElement>(id).value !== value)) return;
   for (const [id, value] of Object.entries(defaults)) el<HTMLInputElement | HTMLSelectElement>(id).value = value;
   el('date-controls').hidden = true;
   syncSortStages();
   refreshVideoAccountFilterOptions();
+  refreshExportOptions();
   updateBatchCoverage();
   render();
 }
@@ -821,8 +832,44 @@ function refreshFilterOptions() {
   populateFilter('batch-group', groupOptions, t('Tất cả nhóm', 'All groups'));
   populateFilter('group-manage-select', groupOptions, t('Chọn nhóm', 'Choose group'));
   refreshVideoAccountFilterOptions();
+  refreshExportOptions();
   renderGroupManager();
   updateBatchCoverage();
+}
+
+function exportScope(): ExportScope {
+  return el<HTMLSelectElement>('export-scope').value as ExportScope;
+}
+
+function exportReels(): Reel[] {
+  return selectExportReels(allReels, visibleReels, currentFilters(), accountGroups, exportScope(), el<HTMLSelectElement>('export-target').value);
+}
+
+function refreshExportOptions() {
+  const scope = exportScope();
+  const targetControl = el<HTMLLabelElement>('export-target-control');
+  targetControl.hidden = scope !== 'group' && scope !== 'account';
+  if (targetControl.hidden) return;
+  const group = scope === 'group';
+  el('export-target-label').textContent = t(group ? 'CHỌN NHÓM' : 'CHỌN TÀI KHOẢN', group ? 'CHOOSE GROUP' : 'CHOOSE ACCOUNT');
+  populateFilter('export-target', group
+    ? accountGroups.map(item => [item.id, item.name] as [string, string]).sort((a, b) => a[1].localeCompare(b[1], language))
+    : videoAccountOptions(), t(group ? 'Chọn nhóm' : 'Chọn tài khoản', group ? 'Choose group' : 'Choose account'));
+}
+
+function updateExportCoverage() {
+  const scope = exportScope();
+  const target = el<HTMLSelectElement>('export-target').value;
+  const count = exportReels().length;
+  el<HTMLButtonElement>('csv-button').disabled = count === 0;
+  el<HTMLButtonElement>('xlsx-button').disabled = count === 0;
+  el('export-coverage').textContent = scope === 'visible'
+    ? t(`Sẽ xuất ${numberFormat.format(count)} video đang hiển thị, theo bộ lọc và Top hiện tại.`, `Exports ${numberFormat.format(count)} displayed videos, using the current filters and Top.`)
+    : scope === 'group' && !target
+      ? t('Chọn nhóm để xuất video của các tài khoản trong nhóm.', 'Choose a group to export videos from its accounts.')
+      : scope === 'account' && !target
+        ? t('Chọn tài khoản để xuất video của tài khoản đó.', 'Choose an account to export its videos.')
+        : t(`Sẽ xuất ${numberFormat.format(count)} video đã lưu; bỏ qua bộ lọc và Top hiện tại. Sắp xếp theo tiêu chí Chọn Top theo.`, `Exports ${numberFormat.format(count)} saved videos; current filters and Top are ignored. Sorted by Select Top by.`);
 }
 
 function refreshVideoAccountFilterOptions() {
@@ -889,12 +936,11 @@ function render() {
   }
   el('result-count').textContent = t(`${visibleReels.length}/${allFiltered.length} kết quả`, `${visibleReels.length}/${allFiltered.length} results`);
   el('scope-detail').textContent = t(
-    `Phạm vi thống kê: ${numberFormat.format(allFiltered.length)} video sau bộ lọc trên ${numberFormat.format(allReels.length)} video đã lưu. Bảng và tệp xuất giới hạn Top ${filters.top}.${filters.range !== 'all' ? ' Video thiếu ngày đăng không xuất hiện khi lọc thời gian.' : ''}`,
-    `Scope: ${numberFormat.format(allFiltered.length)} videos after filters out of ${numberFormat.format(allReels.length)} saved. The list and exports show Top ${filters.top}.${filters.range !== 'all' ? ' Videos without a posted date are excluded by time filters.' : ''}`
+    `Phạm vi thống kê: ${numberFormat.format(allFiltered.length)} video sau bộ lọc trên ${numberFormat.format(allReels.length)} video đã lưu. Bảng giới hạn Top ${filters.top}.${filters.range !== 'all' ? ' Video thiếu ngày đăng không xuất hiện khi lọc thời gian.' : ''}`,
+    `Scope: ${numberFormat.format(allFiltered.length)} videos after filters out of ${numberFormat.format(allReels.length)} saved. The list shows Top ${filters.top}.${filters.range !== 'all' ? ' Videos without a posted date are excluded by time filters.' : ''}`
   );
   el('data-count').textContent = t(`${numberFormat.format(allReels.length)} video đã lưu`, `${numberFormat.format(allReels.length)} videos saved`);
-  el<HTMLButtonElement>('csv-button').disabled = !visibleReels.length;
-  el<HTMLButtonElement>('xlsx-button').disabled = !visibleReels.length;
+  updateExportCoverage();
   const deletion = selectedAccountDeletion();
   el<HTMLButtonElement>('delete-account-button').disabled = !deletion || !!activeScan || scanStarting || scanFinalizing || !!batchRun || deletingAccount || groupBusy;
   el('delete-scope').textContent = deletion
@@ -1026,8 +1072,31 @@ syncSortStages();
     render();
   });
 });
-el<HTMLButtonElement>('csv-button').addEventListener('click', () => download('ffb-lens-reels.csv', new Blob([toCsv(visibleReels, visibleScores)], { type: 'text/csv;charset=utf-8' })));
-el<HTMLButtonElement>('xlsx-button').addEventListener('click', () => download('ffb-lens-reels.xlsx', new Blob([toXlsx(visibleReels, visibleScores) as BlobPart], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' })));
+el<HTMLSelectElement>('export-scope').addEventListener('change', () => {
+  const scope = exportScope();
+  el<HTMLSelectElement>('export-target').value = '';
+  refreshExportOptions();
+  const currentTarget = scope === 'group' ? el<HTMLSelectElement>('group-filter').value
+    : scope === 'account' ? el<HTMLSelectElement>('page-filter').value : '';
+  if (currentTarget) el<HTMLSelectElement>('export-target').value = currentTarget;
+  updateExportCoverage();
+});
+el<HTMLSelectElement>('export-target').addEventListener('change', updateExportCoverage);
+function downloadExport(format: 'csv' | 'xlsx') {
+  const reels = exportReels();
+  if (!reels.length) return;
+  const scope = exportScope();
+  const selected = el<HTMLSelectElement>('export-target').selectedOptions[0]?.textContent || '';
+  const slug = selected.normalize('NFD').replace(/[\u0300-\u036f]/gu, '').toLowerCase().replace(/[^a-z0-9]+/gu, '-').replace(/^-|-$/gu, '').slice(0, 50);
+  const name = `ffb-lens-videos-${scope}${slug && (scope === 'group' || scope === 'account') ? `-${slug}` : ''}.${format}`;
+  const baselines = scope === 'visible' ? null : outlierBaselines(allReels, { ...currentFilters(), groupAccountKeys: null, range: 'all' });
+  const scores = baselines ? reels.map(reel => reelOutlierScore(reel, baselines)) : visibleScores;
+  download(name, format === 'csv'
+    ? new Blob([toCsv(reels, scores)], { type: 'text/csv;charset=utf-8' })
+    : new Blob([toXlsx(reels, scores) as BlobPart], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }));
+}
+el<HTMLButtonElement>('csv-button').addEventListener('click', () => downloadExport('csv'));
+el<HTMLButtonElement>('xlsx-button').addEventListener('click', () => downloadExport('xlsx'));
 function deletionLocked(): boolean {
   return !!activeScan || scanStarting || scanFinalizing || !!batchRun || deletingAccount || groupBusy || coverBusy;
 }

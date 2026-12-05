@@ -28,3 +28,12 @@ body{min-width:0}
   .metrics>div:nth-child(3){padding-left:0;border-left:0}
   .metrics>div:nth-child(n+3){border-top:1px solid #2e4033;padding-top:10px}
 }
+
+.export-panel{margin-top:18px;padding:14px;border:1px solid #354b3a;border-radius:10px;background:#14221a}
+.export-controls{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:9px}
+.export-controls .control{min-width:0}
+.export-controls .control[hidden]{display:none}
+.export-controls select{width:100%;background:#111c17;color:#e8efea;border:1px solid #3a4c3e;border-radius:8px;padding:11px 12px;font-size:12px}
+.export-coverage{color:#a8bca8;font-size:11px;line-height:1.5;margin:10px 0}
+.export-actions{display:flex;gap:8px;flex-wrap:wrap}
+@media(max-width:520px){.export-controls{grid-template-columns:minmax(0,1fr)}}
