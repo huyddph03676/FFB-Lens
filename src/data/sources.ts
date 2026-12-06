@@ -1,6 +1,6 @@
 import type { Reel } from '../types';
 import { importCsv } from './csv';
-import { writeReels } from './db';
+import { updateReels } from './db';
 import { dedupe } from './engine';
 import { normalizeDate, normalizePageUrl, normalizeUrl, reelIdentity } from './normalize';
 import type { VisibleReel } from '../facebook/extract';
@@ -126,12 +126,7 @@ export interface IngestResult {
   duplicateCount: number;
 }
 
-export async function ingestSourceBatch(
-  existing: Reel[],
-  batch: SourceBatch,
-  persist: (reels: Reel[]) => Promise<void> = writeReels
-): Promise<IngestResult> {
-  const validated = batch.reels.map(reel => validateRecord(reel, batch.viewsMetric));
+function mergeBatch(existing: Reel[], batch: SourceBatch, validated: Reel[]): IngestResult {
   const merged = dedupe([...existing, ...validated]);
   if (batch.adapterId === 'facebook_visible_tab' || batch.adapterId === 'tiktok_visible_tab') {
     const byId = new Map(merged.map(reel => [reelIdentity(reel), reel]));
@@ -154,10 +149,28 @@ export async function ingestSourceBatch(
       }
     }
   }
-  await persist(merged);
   return {
     reels: merged,
     newCount: Math.max(0, merged.length - existing.length),
     duplicateCount: existing.length + validated.length - merged.length
   };
+}
+
+export async function ingestSourceBatch(
+  existing: Reel[],
+  batch: SourceBatch,
+  persist?: (reels: Reel[]) => Promise<void>
+): Promise<IngestResult> {
+  const validated = batch.reels.map(reel => validateRecord(reel, batch.viewsMetric));
+  if (persist) {
+    const result = mergeBatch(existing, batch, validated);
+    await persist(result.reels);
+    return result;
+  }
+  let result!: IngestResult;
+  await updateReels(current => {
+    result = mergeBatch(current, batch, validated);
+    return result.reels;
+  });
+  return result;
 }

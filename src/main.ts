@@ -1,7 +1,7 @@
 import './style.css';
 import { toCsv } from './data/csv';
 import { accountDisplayLabel, dedupe, distinctAccountLabels, filterAndRank, filterReels, outlierBaselines, pageKey, reelOutlierScore, removeAccountReels, summarize } from './data/engine';
-import { readGroups, readReels, writeGroups, writeReels } from './data/db';
+import { readDeletionBackup, readGroups, readReels, restoreDeletionBackup, updateReels, writeGroups } from './data/db';
 import { namedGroup, renameGroup, setGroupMember, type AccountGroup } from './data/groups';
 import { browserVisibleBatch, csvFileSource, ingestSourceBatch, tiktokVisibleBatch } from './data/sources';
 import { toXlsx } from './data/xlsx';
@@ -154,7 +154,7 @@ app.innerHTML = `
         <p id="export-coverage" class="export-coverage"></p>
         <div class="export-actions"><button id="csv-button" class="button ghost" disabled>↓ CSV</button><button id="xlsx-button" class="button ghost" disabled>↓ XLSX</button></div>
       </div>
-      <div class="toolbar"><span id="data-count">0 video đã lưu</span><div><button id="delete-account-button" class="text-button danger" disabled>Xóa video của tài khoản</button></div></div>
+      <div class="toolbar"><span id="data-count">0 video đã lưu</span><div><button id="restore-deletion-button" class="text-button" hidden>Khôi phục lần xóa gần nhất</button><button id="delete-account-button" class="text-button danger" disabled>Xóa video của tài khoản</button></div></div>
       <p id="delete-scope" class="field-help">Chọn một tài khoản để xóa riêng video của tài khoản đó.</p>
       <div id="list" class="reel-list"></div>
       </details>
@@ -225,6 +225,7 @@ function applyLanguage(next: Language) {
   if (lastNotice) notice(lastNotice.vi, lastNotice.error, lastNotice.en);
 }
 let allReels: Reel[] = [];
+let deletionBackupCount = 0;
 let accountGroups: AccountGroup[] = [];
 let groupBusy = false;
 let groupStatus = { vi: '', en: '' };
@@ -430,6 +431,7 @@ function scanButtons(running: boolean) {
   el<HTMLSelectElement>('batch-group').disabled = !!batchRun;
   el<HTMLSelectElement>('scan-steps').disabled = busy;
   el<HTMLButtonElement>('delete-account-button').disabled = busy || !selectedAccountDeletion();
+  el<HTMLButtonElement>('restore-deletion-button').disabled = busy || deletionBackupCount === 0;
   el<HTMLButtonElement>('import-button').disabled = busy;
   el<HTMLButtonElement>('sample-button').disabled = busy;
   el<HTMLButtonElement>('cover-get').disabled = busy;
@@ -940,6 +942,10 @@ function render() {
     `Scope: ${numberFormat.format(allFiltered.length)} videos after filters out of ${numberFormat.format(allReels.length)} saved. The list shows Top ${filters.top}.${filters.range !== 'all' ? ' Videos without a posted date are excluded by time filters.' : ''}`
   );
   el('data-count').textContent = t(`${numberFormat.format(allReels.length)} video đã lưu`, `${numberFormat.format(allReels.length)} videos saved`);
+  const restoreButton = el<HTMLButtonElement>('restore-deletion-button');
+  restoreButton.hidden = deletionBackupCount === 0;
+  restoreButton.disabled = deletionLocked();
+  restoreButton.textContent = t(`Khôi phục lần xóa gần nhất (${numberFormat.format(deletionBackupCount)} video)`, `Restore last deletion (${numberFormat.format(deletionBackupCount)} videos)`);
   updateExportCoverage();
   const deletion = selectedAccountDeletion();
   el<HTMLButtonElement>('delete-account-button').disabled = !deletion || !!activeScan || scanStarting || scanFinalizing || !!batchRun || deletingAccount || groupBusy;
@@ -1108,9 +1114,8 @@ async function deleteAccountData(key: string, label: string) {
   deletingAccount = true;
   scanButtons(false);
   try {
-    const remaining = removeAccountReels(allReels, key);
-    await writeReels(remaining);
-    allReels = remaining;
+    allReels = await updateReels(current => removeAccountReels(current, key), { allowEmpty: true, backupBefore: true });
+    try { deletionBackupCount = (await readDeletionBackup())?.reels.length || 0; } catch { deletionBackupCount = 0; }
     refreshFilterOptions();
     render();
     notice(`Đã xóa video của ${label}.`, false, `Deleted videos for ${label}.`);
@@ -1124,9 +1129,8 @@ async function deleteSavedItem(url: string) {
   deletingAccount = true;
   scanButtons(false);
   try {
-    const remaining = allReels.filter(reel => reel.reel_url !== url);
-    await writeReels(remaining);
-    allReels = remaining;
+    allReels = await updateReels(current => current.filter(reel => reel.reel_url !== url), { allowEmpty: true, backupBefore: true });
+    try { deletionBackupCount = (await readDeletionBackup())?.reels.length || 0; } catch { deletionBackupCount = 0; }
     refreshFilterOptions();
     render();
     notice('Đã xóa video.', false, 'Video deleted.');
@@ -1137,6 +1141,21 @@ async function deleteSavedItem(url: string) {
 el<HTMLButtonElement>('delete-account-button').addEventListener('click', () => {
   const deletion = selectedAccountDeletion();
   if (deletion) void deleteAccountData(deletion.key, deletion.label);
+});
+el<HTMLButtonElement>('restore-deletion-button').addEventListener('click', async () => {
+  if (deletionLocked() || !deletionBackupCount || !window.confirm(t('Khôi phục các video của lần xóa gần nhất?', 'Restore videos from the last deletion?'))) return;
+  deletingAccount = true;
+  scanButtons(false);
+  try {
+    const restored = await restoreDeletionBackup();
+    if (!restored) { deletionBackupCount = 0; render(); return; }
+    allReels = restored;
+    deletionBackupCount = 0;
+    refreshFilterOptions();
+    render();
+    notice('Đã khôi phục video của lần xóa gần nhất.', false, 'Restored videos from the last deletion.');
+  } catch { notice('Không thể khôi phục dữ liệu cục bộ.', true, 'Could not restore local data.'); }
+  finally { deletingAccount = false; scanButtons(false); }
 });
 if (typeof chrome !== 'undefined' && chrome.runtime) chrome.runtime.onMessage.addListener((message, sender) => {
   if (message.type === 'FFB_SCAN_UPDATE') handleScanUpdate(message, sender);
@@ -1159,5 +1178,11 @@ setInterval(() => {
   }
 }, 5_000);
 
-try { allReels = dedupe(await readReels()); accountGroups = await readGroups(); applyLanguage(language); void detectActivePage(true); }
+try {
+  allReels = dedupe(await readReels());
+  accountGroups = await readGroups();
+  try { deletionBackupCount = (await readDeletionBackup())?.reels.length || 0; } catch { deletionBackupCount = 0; }
+  applyLanguage(language);
+  void detectActivePage(true);
+}
 catch { applyLanguage(language); notice('Không thể mở lưu trữ cục bộ. Hãy kiểm tra quyền lưu dữ liệu của Chrome.', true); }
