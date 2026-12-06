@@ -1,6 +1,6 @@
 # Privacy Policy — FFB Lens
 
-Updated December 5, 2026. Applies to FFB Lens extension version 0.9.8.
+Updated December 6, 2026. Applies to FFB Lens extension version 0.9.9.
 
 ## Data processed
 
@@ -8,6 +8,7 @@ Updated December 5, 2026. Applies to FFB Lens extension version 0.9.8.
 - When the user starts **Rescan saved accounts**, the extension selects only saved accounts on the chosen platform, opens one active tab for each account in turn, reads and saves the available video data within the selected scroll limit, then closes that tab. The user can stop the queue. Accounts without a valid profile URL are skipped.
 - The account URL provides context for scanned Reels and CSV rows missing `page_url`. The extension does not make its own Facebook endpoint requests or read cookies, passwords, or content outside the tab selected by the user or tabs it creates for a user-started batch scan. GraphQL responses are processed temporarily to extract the Reel fields above; raw responses are not stored.
 - Named account groups and their account memberships are stored in a separate local IndexedDB object store. A group can contain Facebook and TikTok accounts. Selecting a group filters rankings or narrows a user-started batch scan; group data is not sent to a server or included in video exports.
+- User-selected used marks are stored by video identity in a separate local IndexedDB object store. Rescanning updates video metrics without changing these marks. The marks can filter rankings and are included as a `used` column in CSV/XLSX exports; importing `used=1` restores a mark. Deleting a video does not erase its mark, so restoring or rescanning that video retains the status.
 - Before a user-confirmed video deletion, the extension stores one local backup of the deleted videos. **Restore last deletion** merges that backup with current records and removes the backup. A later deletion replaces the previous backup. The backup is not uploaded or included in exports.
 - On a TikTok profile, the extension reads visible video cards, page data, and video responses already loaded in that tab. It stores the profile display name when available, profile and video URLs, captions, posted dates, and available view, like, comment, and share counts in the same local IndexedDB. It does not make its own TikTok endpoint requests or store raw responses.
 - When the user clicks **Get cover link from tab** on an individual Facebook Reel, the extension reads an image URL already present on that tab, shows it in the side panel, and offers Copy link and Open image. This URL is not saved in IndexedDB or exported with video data. Opening the image navigates Chrome to that URL at the user's request.

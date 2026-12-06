@@ -1,5 +1,6 @@
 import { strToU8, zipSync } from 'fflate';
 import { columns } from './csv';
+import { reelIdentity } from './normalize';
 import type { Reel } from '../types';
 
 const xmlEscape = (value: string) => value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&apos;');
@@ -17,8 +18,8 @@ function cell(value: unknown, ref: string): string {
   return `<c r="${ref}" t="inlineStr"><is><t xml:space="preserve">${xmlEscape(str)}</t></is></c>`;
 }
 
-export function toXlsx(reels: Reel[], outlierScores: (number | null)[] = []): Uint8Array {
-  const rows = [[...columns, 'outlier_score'], ...reels.map((reel, i) => [...columns.map(key => reel[key]), outlierScores[i] ?? null])];
+export function toXlsx(reels: Reel[], outlierScores: (number | null)[] = [], usedVideoIds = new Set<string>()): Uint8Array {
+  const rows = [[...columns, 'outlier_score', 'used'], ...reels.map((reel, i) => [...columns.map(key => reel[key]), outlierScores[i] ?? null, Number(usedVideoIds.has(reelIdentity(reel)))])];
   const sheetRows = rows.map((row, i) => `<row r="${i + 1}">${row.map((value, j) => cell(value, `${colName(j)}${i + 1}`)).join('')}</row>`).join('');
   const sheet = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetViews><sheetView workbookViewId="0"/></sheetViews><sheetData>${sheetRows}</sheetData></worksheet>`;
   const files: Record<string, Uint8Array> = {

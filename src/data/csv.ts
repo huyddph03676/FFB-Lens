@@ -1,4 +1,4 @@
-import { normalizeDate, normalizePageUrl, normalizeUrl, parseCount } from './normalize';
+import { normalizeDate, normalizePageUrl, normalizeUrl, parseCount, reelIdentity } from './normalize';
 import type { Reel } from '../types';
 
 export const columns: (keyof Reel)[] = [
@@ -48,14 +48,16 @@ export function parseCsv(text: string): string[][] {
   return rows;
 }
 
-export interface ImportResult { reels: Reel[]; skipped: number; invalidMetrics: number; total: number }
+export interface ImportResult { reels: Reel[]; usedVideoIds: string[]; skipped: number; invalidMetrics: number; total: number }
 
 export function importCsv(text: string, fallbackPageUrl = '', collectedAt = new Date().toISOString()): ImportResult {
   const rows = parseCsv(text);
   if (!rows.length) throw new Error('Tệp CSV trống.');
   const headers = rows[0].map(keyOf);
+  const usedColumn = rows[0].findIndex(header => header.trim().toLowerCase() === 'used');
   if (!headers.includes('reel_url')) throw new Error('CSV cần cột reel_url (hoặc url/link).');
   const reels: Reel[] = [];
+  const usedVideoIds: string[] = [];
   let skipped = 0, invalidMetrics = 0;
   for (const row of rows.slice(1)) {
     const record: Record<string, string> = {};
@@ -67,7 +69,7 @@ export function importCsv(text: string, fallbackPageUrl = '', collectedAt = new 
       if (raw && result === null) invalidMetrics++;
       return result;
     };
-    reels.push({
+    const reel: Reel = {
       page_name: record.page_name || '',
       page_url: normalizePageUrl(record.page_url || fallbackPageUrl) || '',
       reel_id: record.reel_id || '', reel_url: reelUrl,
@@ -76,9 +78,13 @@ export function importCsv(text: string, fallbackPageUrl = '', collectedAt = new 
       published_at: normalizeDate(record.published_at),
       collected_at: normalizeDate(record.collected_at) || collectedAt,
       source: record.source || 'csv_import'
-    });
+    };
+    reels.push(reel);
+    if (usedColumn >= 0 && ['1', 'true', 'yes', 'used', 'đã dùng'].includes((row[usedColumn] || '').trim().toLowerCase())) {
+      usedVideoIds.push(reelIdentity(reel));
+    }
   }
-  return { reels, skipped, invalidMetrics, total: rows.length - 1 };
+  return { reels, usedVideoIds, skipped, invalidMetrics, total: rows.length - 1 };
 }
 
 function csvCell(value: unknown): string {
@@ -87,8 +93,8 @@ function csvCell(value: unknown): string {
   return `"${str.replace(/"/g, '""')}"`;
 }
 
-export function toCsv(reels: Reel[], outlierScores: (number | null)[] = []): string {
-  return '\ufeff' + [[...columns, 'outlier_score'].join(','),
-    ...reels.map((reel, i) => [...columns.map(key => csvCell(reel[key])), csvCell(outlierScores[i] ?? null)].join(','))
+export function toCsv(reels: Reel[], outlierScores: (number | null)[] = [], usedVideoIds = new Set<string>()): string {
+  return '\ufeff' + [[...columns, 'outlier_score', 'used'].join(','),
+    ...reels.map((reel, i) => [...columns.map(key => csvCell(reel[key])), csvCell(outlierScores[i] ?? null), csvCell(usedVideoIds.has(reelIdentity(reel)) ? 1 : 0)].join(','))
   ].join('\r\n');
 }

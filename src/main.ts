@@ -1,11 +1,13 @@
 import './style.css';
 import { toCsv } from './data/csv';
 import { accountDisplayLabel, dedupe, distinctAccountLabels, filterAndRank, filterReels, outlierBaselines, pageKey, reelOutlierScore, removeAccountReels, summarize } from './data/engine';
-import { readDeletionBackup, readGroups, readReels, restoreDeletionBackup, updateReels, writeGroups } from './data/db';
+import { markVideoIdsUsed, readDeletionBackup, readGroups, readReels, readUsedVideoIds, restoreDeletionBackup, toggleVideoUsed, updateReels, writeGroups } from './data/db';
 import { namedGroup, renameGroup, setGroupMember, type AccountGroup } from './data/groups';
 import { browserVisibleBatch, csvFileSource, ingestSourceBatch, tiktokVisibleBatch } from './data/sources';
 import { toXlsx } from './data/xlsx';
 import { selectExportReels, type ExportScope } from './data/export-scope';
+import { filterByUsage, usedVideoCount, type UsageFilter } from './data/usage';
+import { reelIdentity } from './data/normalize';
 import { pageContextFromTab } from './data/account-context';
 import { isReelsTab, reelIdFromUrl, type VisibleReel } from './facebook/extract';
 import { readCoverFromOpenReel, type ReelCover } from './facebook/cover';
@@ -141,6 +143,7 @@ app.innerHTML = `
         <label class="control"><span>NHÓM TÀI KHOẢN</span><select id="group-filter"><option value="">Tất cả nhóm</option></select></label>
         <label class="control"><span>TÀI KHOẢN</span><select id="page-filter"><option value="">Tất cả tài khoản</option></select></label>
         <label class="control"><span>NGUỒN DỮ LIỆU</span><select id="source-filter"><option value="">Tất cả nguồn</option></select></label>
+        <label class="control"><span>TRẠNG THÁI SỬ DỤNG</span><select id="usage-filter"><option value="">Tất cả video</option><option value="unused">Chưa dùng</option><option value="used">Đã dùng</option></select></label>
         <label class="control"><span>VIEWS TỐI THIỂU</span><input id="min-views" type="number" min="0" step="1" placeholder="Không giới hạn" /></label>
       </div>
       </details>
@@ -225,6 +228,8 @@ function applyLanguage(next: Language) {
   if (lastNotice) notice(lastNotice.vi, lastNotice.error, lastNotice.en);
 }
 let allReels: Reel[] = [];
+let usedVideoIds = new Set<string>();
+const usageBusy = new Set<string>();
 let deletionBackupCount = 0;
 let accountGroups: AccountGroup[] = [];
 let groupBusy = false;
@@ -319,7 +324,7 @@ function resetFiltersForNewAccount() {
   const defaults: Record<string, string> = {
     query: '', sort: 'views', 'sort-within-top': '', 'sort-tie-breaker': '',
     range: 'all', top: '10', from: '', to: '', 'group-filter': '',
-    'page-filter': '', 'source-filter': '', 'min-views': '', 'batch-group': '',
+    'page-filter': '', 'source-filter': '', 'usage-filter': '', 'min-views': '', 'batch-group': '',
     'export-scope': 'visible', 'export-target': ''
   };
   if (!Object.entries(defaults).some(([id, value]) => el<HTMLInputElement | HTMLSelectElement>(id).value !== value)) return;
@@ -910,14 +915,33 @@ function itemDeleteButton(url: string): HTMLButtonElement {
   return button;
 }
 
+async function toggleUsed(reel: Reel) {
+  const id = reelIdentity(reel);
+  if (usageBusy.has(id)) return;
+  usageBusy.add(id);
+  render();
+  try {
+    const used = await toggleVideoUsed(reel);
+    if (used) usedVideoIds.add(id);
+    else usedVideoIds.delete(id);
+  } catch {
+    notice('Không lưu được trạng thái sử dụng của video.', true, 'Could not save the video usage status.');
+  } finally {
+    usageBusy.delete(id);
+    render();
+  }
+}
+
 function render() {
   const filters = currentFilters();
-  const advancedCount = Number(!!filters.pageKey) + Number(!!el<HTMLSelectElement>('group-filter').value) + Number(!!filters.source) + Number(filters.minViews !== null);
+  const usageFilter = el<HTMLSelectElement>('usage-filter').value as UsageFilter;
+  const advancedCount = Number(!!filters.pageKey) + Number(!!el<HTMLSelectElement>('group-filter').value) + Number(!!filters.source) + Number(!!usageFilter) + Number(filters.minViews !== null);
   const advancedActive = el('advanced-active');
   advancedActive.hidden = advancedCount === 0;
   advancedActive.textContent = advancedCount ? t(`${advancedCount} đang áp dụng`, `${advancedCount} active`) : '';
-  visibleReels = filterAndRank(allReels, filters);
-  const allFiltered = filterReels(allReels, filters);
+  const rankingReels = filterByUsage(allReels, usedVideoIds, usageFilter);
+  visibleReels = filterAndRank(rankingReels, filters);
+  const allFiltered = filterReels(rankingReels, filters);
   const baselines = outlierBaselines(allReels, filters);
   visibleScores = visibleReels.map(reel => reelOutlierScore(reel, baselines));
   const stats = summarize(allFiltered);
@@ -941,7 +965,8 @@ function render() {
     `Phạm vi thống kê: ${numberFormat.format(allFiltered.length)} video sau bộ lọc trên ${numberFormat.format(allReels.length)} video đã lưu. Bảng giới hạn Top ${filters.top}.${filters.range !== 'all' ? ' Video thiếu ngày đăng không xuất hiện khi lọc thời gian.' : ''}`,
     `Scope: ${numberFormat.format(allFiltered.length)} videos after filters out of ${numberFormat.format(allReels.length)} saved. The list shows Top ${filters.top}.${filters.range !== 'all' ? ' Videos without a posted date are excluded by time filters.' : ''}`
   );
-  el('data-count').textContent = t(`${numberFormat.format(allReels.length)} video đã lưu`, `${numberFormat.format(allReels.length)} videos saved`);
+  const usedCount = usedVideoCount(allReels, usedVideoIds);
+  el('data-count').textContent = t(`${numberFormat.format(allReels.length)} video đã lưu · ${numberFormat.format(usedCount)} đã dùng`, `${numberFormat.format(allReels.length)} videos saved · ${numberFormat.format(usedCount)} used`);
   const restoreButton = el<HTMLButtonElement>('restore-deletion-button');
   restoreButton.hidden = deletionBackupCount === 0;
   restoreButton.disabled = deletionLocked();
@@ -965,7 +990,9 @@ function render() {
   }
   visibleReels.forEach((reel, i) => {
     const row = document.createElement('article');
-    row.className = 'reel-card';
+    const id = reelIdentity(reel);
+    const used = usedVideoIds.has(id);
+    row.className = `reel-card${used ? ' used' : ''}`;
     const top = document.createElement('div'); top.className = 'reel-top';
     addText(top, 'span', 'rank', String(i + 1).padStart(2, '0'));
     const identity = document.createElement('div'); identity.className = 'reel-identity';
@@ -983,6 +1010,15 @@ function render() {
     addText(foot, 'span', 'score', score === null ? 'Outlier —' : `Outlier ${numberFormat.format(score)}×`);
     addText(foot, 'span', 'source', `${sourceLabel(reel.source)} · ${new Date(reel.collected_at).toLocaleDateString(language === 'en' ? 'en-US' : 'vi-VN')}`);
     row.append(foot);
+    const usedButton = document.createElement('button');
+    usedButton.type = 'button';
+    usedButton.className = 'usage-toggle';
+    usedButton.setAttribute('aria-pressed', String(used));
+    usedButton.setAttribute('aria-label', t(used ? 'Bỏ đánh dấu đã dùng' : 'Đánh dấu video đã dùng', used ? 'Mark video as unused' : 'Mark video as used'));
+    usedButton.textContent = t(used ? '✓ Đã dùng · Bỏ đánh dấu' : '○ Đánh dấu đã dùng', used ? '✓ Used · Mark unused' : '○ Mark as used');
+    usedButton.disabled = usageBusy.has(id);
+    usedButton.addEventListener('click', () => void toggleUsed(reel));
+    row.append(usedButton);
     list.append(row);
   });
 }
@@ -996,6 +1032,17 @@ async function handleFile(file: File) {
     const batch = await csvFileSource.load({ file, fallbackPageUrl: context });
     const result = await ingestSourceBatch(allReels, batch);
     allReels = result.reels;
+    if (batch.usedVideoIds?.length) {
+      try {
+        await markVideoIdsUsed(batch.usedVideoIds);
+        batch.usedVideoIds.forEach(id => usedVideoIds.add(id));
+      } catch {
+        refreshFilterOptions();
+        render();
+        notice('Đã nhập video nhưng không lưu được dấu Đã dùng.', true, 'Videos imported, but used marks could not be saved.');
+        return;
+      }
+    }
     refreshFilterOptions();
     render();
     notice(
@@ -1071,7 +1118,7 @@ el<HTMLButtonElement>('sample-button').addEventListener('click', async () => {
 });
 ['sort', 'sort-within-top', 'sort-tie-breaker'].forEach(id => el<HTMLSelectElement>(id).addEventListener('change', () => { syncSortStages(); render(); }));
 syncSortStages();
-['query', 'range', 'top', 'from', 'to', 'page-filter', 'group-filter', 'source-filter', 'min-views'].forEach(id => {
+['query', 'range', 'top', 'from', 'to', 'page-filter', 'group-filter', 'source-filter', 'usage-filter', 'min-views'].forEach(id => {
   el(id).addEventListener(['query', 'min-views'].includes(id) ? 'input' : 'change', () => {
     if (id === 'group-filter') refreshVideoAccountFilterOptions();
     el('date-controls').hidden = el<HTMLSelectElement>('range').value !== 'custom';
@@ -1098,8 +1145,8 @@ function downloadExport(format: 'csv' | 'xlsx') {
   const baselines = scope === 'visible' ? null : outlierBaselines(allReels, { ...currentFilters(), groupAccountKeys: null, range: 'all' });
   const scores = baselines ? reels.map(reel => reelOutlierScore(reel, baselines)) : visibleScores;
   download(name, format === 'csv'
-    ? new Blob([toCsv(reels, scores)], { type: 'text/csv;charset=utf-8' })
-    : new Blob([toXlsx(reels, scores) as BlobPart], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }));
+    ? new Blob([toCsv(reels, scores, usedVideoIds)], { type: 'text/csv;charset=utf-8' })
+    : new Blob([toXlsx(reels, scores, usedVideoIds) as BlobPart], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }));
 }
 el<HTMLButtonElement>('csv-button').addEventListener('click', () => downloadExport('csv'));
 el<HTMLButtonElement>('xlsx-button').addEventListener('click', () => downloadExport('xlsx'));
@@ -1181,8 +1228,9 @@ setInterval(() => {
 try {
   allReels = dedupe(await readReels());
   accountGroups = await readGroups();
+  usedVideoIds = await readUsedVideoIds();
   try { deletionBackupCount = (await readDeletionBackup())?.reels.length || 0; } catch { deletionBackupCount = 0; }
   applyLanguage(language);
   void detectActivePage(true);
 }
-catch { applyLanguage(language); notice('Không thể mở lưu trữ cục bộ. Hãy kiểm tra quyền lưu dữ liệu của Chrome.', true); }
+catch (error) { applyLanguage(language); notice(error instanceof Error ? error.message : 'Không thể mở lưu trữ cục bộ. Hãy kiểm tra quyền lưu dữ liệu của Chrome.', true); }

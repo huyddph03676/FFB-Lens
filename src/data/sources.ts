@@ -17,6 +17,7 @@ export interface SourceBatch {
   coverage: Coverage;
   viewsMetric: ViewsMetric;
   reels: Reel[];
+  usedVideoIds?: string[];
   total: number;
   skipped: number;
   invalidMetrics: number;

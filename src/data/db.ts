@@ -1,25 +1,36 @@
 import type { Reel } from '../types';
 import type { AccountGroup } from './groups';
 import { dedupe } from './engine';
+import { reelIdentity } from './normalize';
 
 const DB_NAME = 'ffb-lens';
 const STORE = 'reels';
 const GROUP_STORE = 'account_groups';
 const BACKUP_STORE = 'video_deletion_backup';
+const USAGE_STORE = 'video_usage';
 interface DeletionBackup { id: 'latest'; reels: Reel[]; createdAt: string }
+interface UsageRecord { id: string; usedAt: string }
 
 function openDb(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
-    const request = indexedDB.open(DB_NAME, 4);
+    const request = indexedDB.open(DB_NAME, 5);
+    let blocked = false;
     request.onupgradeneeded = () => {
       const db = request.result;
       if (!db.objectStoreNames.contains(STORE)) db.createObjectStore(STORE, { keyPath: 'reel_url' });
       if (!db.objectStoreNames.contains(GROUP_STORE)) db.createObjectStore(GROUP_STORE, { keyPath: 'id' });
       if (!db.objectStoreNames.contains(BACKUP_STORE)) db.createObjectStore(BACKUP_STORE, { keyPath: 'id' });
+      if (!db.objectStoreNames.contains(USAGE_STORE)) db.createObjectStore(USAGE_STORE, { keyPath: 'id' });
     };
-    request.onsuccess = () => resolve(request.result);
+    request.onsuccess = () => {
+      if (blocked) request.result.close();
+      else resolve(request.result);
+    };
     request.onerror = () => reject(request.error);
-    request.onblocked = () => reject(new Error('Close other FFB Lens panels before opening local storage.'));
+    request.onblocked = () => {
+      blocked = true;
+      reject(new Error('Hãy đóng các bảng FFB Lens khác rồi mở lại addon để hoàn tất cập nhật lưu trữ.'));
+    };
   });
 }
 
@@ -54,6 +65,48 @@ export async function readReels(): Promise<Reel[]> {
     request.onsuccess = () => resolve(request.result as Reel[]);
     request.onerror = () => reject(request.error);
     tx.oncomplete = () => db.close();
+  });
+}
+
+export async function readUsedVideoIds(): Promise<Set<string>> {
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(USAGE_STORE, 'readonly');
+    const request = tx.objectStore(USAGE_STORE).getAll();
+    request.onsuccess = () => resolve(new Set((request.result as UsageRecord[]).map(record => record.id)));
+    request.onerror = () => reject(request.error);
+    tx.oncomplete = () => db.close();
+  });
+}
+
+export async function toggleVideoUsed(reel: Reel): Promise<boolean> {
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(USAGE_STORE, 'readwrite');
+    const store = tx.objectStore(USAGE_STORE);
+    const id = reelIdentity(reel);
+    let used = false;
+    const request = store.get(id);
+    request.onsuccess = () => {
+      used = !request.result;
+      if (used) store.put({ id, usedAt: new Date().toISOString() } satisfies UsageRecord);
+      else store.delete(id);
+    };
+    tx.oncomplete = () => { db.close(); resolve(used); };
+    tx.onabort = () => { db.close(); reject(tx.error || new Error('Could not update video usage.')); };
+  });
+}
+
+export async function markVideoIdsUsed(ids: string[]): Promise<void> {
+  if (!ids.length) return;
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(USAGE_STORE, 'readwrite');
+    const store = tx.objectStore(USAGE_STORE);
+    const usedAt = new Date().toISOString();
+    for (const id of new Set(ids)) store.put({ id, usedAt } satisfies UsageRecord);
+    tx.oncomplete = () => { db.close(); resolve(); };
+    tx.onabort = () => { db.close(); reject(tx.error || new Error('Could not import video usage.')); };
   });
 }
 

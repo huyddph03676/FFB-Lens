@@ -102,6 +102,15 @@ describe('CSV import and export', () => {
     expect(sheet).toContain('<c r="M2"><v>2.5</v></c>');
     expect(sheet).not.toContain('<f>');
   });
+  it('round-trips used marks through CSV and includes them in XLSX', () => {
+    const used = new Set([reelIdentity(base)]);
+    const csv = toCsv([base, { ...base, reel_url: 'https://facebook.com/reel/2', reel_id: '2' }], [], used);
+    expect(parseCsv(csv)[0].at(-1)).toBe('used');
+    expect(parseCsv(csv).slice(1).map(row => row.at(-1))).toEqual(['1', '0']);
+    expect(importCsv(csv).usedVideoIds).toEqual([reelIdentity(base)]);
+    const files = unzipSync(toXlsx([base], [], used));
+    expect(strFromU8(files['xl/worksheets/sheet1.xml'])).toContain('<c r="N2"><v>1</v></c>');
+  });
 });
 
 describe('source adapter boundary', () => {
