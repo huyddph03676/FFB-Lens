@@ -18,6 +18,7 @@ import { englishUi, translateError, type Language } from './i18n';
 import type { DateRange, Filters, Reel, SortKey } from './types';
 import { activeBrowserTab, readableActiveTab } from './browser/active-tab';
 import { batchAccounts, type BatchAccount, type ScanPlatform } from './browser/batch-accounts';
+import { parseScanLimit, type ScanLimit } from './browser/scan-limit';
 
 declare const chrome: {
   tabs?: {
@@ -70,7 +71,8 @@ app.innerHTML = `
       <input id="page-url" type="url" placeholder="https://www.tiktok.com/@username" spellcheck="false" />
       <div class="page-actions"><button id="detect-page" class="button ghost" type="button">Nhận tài khoản từ tab</button><a id="open-page" class="button ghost" target="_blank" rel="noopener noreferrer" hidden>Mở mục Reels ↗</a></div>
       <p id="page-status" class="field-help">Mở mục Reels Facebook hoặc hồ sơ TikTok rồi bấm biểu tượng FFB Lens.</p>
-      <div class="scan-controls"><label class="control"><span>GIỚI HẠN BƯỚC QUÉT</span><select id="scan-steps"><option value="10">10 bước</option><option value="30" selected>30 bước</option><option value="60">60 bước</option><option value="100">100 bước</option></select></label><button id="scan-start" class="button primary" type="button">Quét video trên tab</button><button id="scan-stop" class="button ghost" type="button" disabled>Dừng</button></div>
+      <div class="scan-controls"><label class="control"><span>PHẠM VI QUÉT</span><select id="scan-steps"><option value="10">10 bước</option><option value="30" selected>30 bước</option><option value="60">60 bước</option><option value="100">100 bước</option><option value="all">Đến khi hết video</option></select></label><button id="scan-start" class="button primary" type="button">Quét video trên tab</button><button id="scan-stop" class="button ghost" type="button" disabled>Dừng</button></div>
+      <p class="field-help">Chế độ đến hết tự dừng khi danh sách kết thúc; giới hạn an toàn 1.500 video hoặc 30 phút mỗi tài khoản. Áp dụng cả quét lại danh sách.</p>
       <div id="scan-status" class="scan-status" role="status" aria-live="polite">Chưa quét. Chrome sẽ hỏi quyền đọc Facebook hoặc TikTok khi bạn bấm Quét lần đầu.</div>
       <details class="cover-card disclosure" data-panel="cover">
         <summary>Ảnh bìa Reel đang mở</summary>
@@ -500,7 +502,7 @@ async function ensureObserver(platform: ScanPlatform) {
   }]);
 }
 
-async function runInjectedScan(tabId: number, pageUrl: string, platform: ScanPlatform, maxSteps: number, signal?: AbortSignal): Promise<ScanOutcome> {
+async function runInjectedScan(tabId: number, pageUrl: string, platform: ScanPlatform, maxSteps: ScanLimit, signal?: AbortSignal): Promise<ScanOutcome> {
   if (!chrome?.tabs || !chrome.scripting) throw new Error('Không thể truy cập tab cần quét.');
   if (signal?.aborted) throw new Error('Đã dừng quét hàng loạt.');
   await chrome.scripting.executeScript({ target: { tabId }, files: [platform === 'tiktok' ? 'tiktok-content.js' : 'content.js'] });
@@ -542,7 +544,7 @@ async function startScan() {
     await ensureObserver(platform);
     setScanStatus(`Đang tải lại tab ${platform === 'tiktok' ? 'TikTok' : 'Reels'} để ghi nhận số liệu…`, `Reloading the ${platform === 'tiktok' ? 'TikTok profile' : 'Reels'} tab to capture metrics…`);
     await reloadAndWait(tab.id);
-    const result = await runInjectedScan(tab.id, pageUrl, platform, Number(el<HTMLSelectElement>('scan-steps').value));
+    const result = await runInjectedScan(tab.id, pageUrl, platform, parseScanLimit(el<HTMLSelectElement>('scan-steps').value));
     if (!result.ok && result.reason) setScanStatus(result.reason, translateError(result.reason, 'en'));
   } catch (error) {
     activeScan = null;
@@ -595,7 +597,7 @@ async function startBatchScan() {
     if (run.stopRequested) return;
     if (!granted) throw new Error('Chrome chưa được cấp quyền cho nền tảng đã chọn.');
     await ensureObserver(platform);
-    const maxSteps = Number(el<HTMLSelectElement>('scan-steps').value);
+    const maxSteps = parseScanLimit(el<HTMLSelectElement>('scan-steps').value);
     for (const account of accounts) {
       if (run.stopRequested) break;
       try {
@@ -609,12 +611,13 @@ async function startBatchScan() {
         if (run.stopRequested) break;
         const result = await runInjectedScan(tab.id, account.pageUrl, platform, maxSteps, run.navigation.signal);
         run.completed++;
-        if (result.ok) run.succeeded++;
+        const reachedSafetyLimit = maxSteps === 'all' && /^(?:Đã đạt giới hạn an toàn 30 phút|Đã đạt giới hạn 1\.500)/u.test(result.reason);
+        if (result.ok && !reachedSafetyLimit) run.succeeded++;
         else run.failed++;
         batchLog.push({
-          vi: `${account.label}: ${result.ok ? `đã cập nhật ${result.count} video` : `không hoàn tất (${result.reason})`}`,
-          en: `${account.label}: ${result.ok ? `updated ${result.count} videos` : `did not complete (${translateError(result.reason, 'en')})`}`,
-          failed: !result.ok
+          vi: `${account.label}: ${reachedSafetyLimit ? `đã cập nhật ${result.count} video nhưng chưa tới cuối (${result.reason})` : result.ok ? `đã cập nhật ${result.count} video` : `không hoàn tất (${result.reason})`}`,
+          en: `${account.label}: ${reachedSafetyLimit ? `updated ${result.count} videos before reaching the end (${translateError(result.reason, 'en')})` : result.ok ? `updated ${result.count} videos` : `did not complete (${translateError(result.reason, 'en')})`}`,
+          failed: !result.ok || reachedSafetyLimit
         });
         renderBatchMessages();
       } catch (error) {

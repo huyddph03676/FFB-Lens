@@ -1,12 +1,13 @@
-# FFB Lens 0.9.10 Release Checklist
+# FFB Lens 0.9.11 Release Checklist
 
 ## Current status
 
 - The MV3 source, 16/48/128 px icons, side panel, sample file, in-extension privacy pages, and a draft public privacy policy are present.
-- Running the package command creates `release/ffb-lens-0.9.10.zip`. The ZIP excludes `node_modules`, TypeScript source, and access keys.
+- Running the package command creates `release/ffb-lens-0.9.11.zip`. The ZIP excludes `node_modules`, TypeScript source, and access keys.
 - Real-world testing is still needed on the Reels tabs of multiple Pages and profiles because Meta can change the DOM, GraphQL request parameters, or response structure. Facebook request pagination has not yet been verified in a logged-in browser in this environment.
 - Test TikTok profile scans on a logged-in browser before release: verify profile URL recognition, host permission, video tiles, scrolling, views, dates, likes, comments, shares, deduplication after rescanning, and the Facebook/TikTok account separation. TikTok page behavior has not been verified live in this environment.
 - Facebook feed post scanning has been removed. Confirm the side panel and ZIP do not contain the post scanner. Existing local post records from older versions must be left untouched.
+- Test **Until the end of videos** on Facebook and TikTok, including one account in a batch scan. Confirm that it continues beyond 100 steps when needed, stops at the end, and reports the 1,500-video or 30-minute safety limit as incomplete if reached.
 
 ## Checks before Chrome Web Store submission
 

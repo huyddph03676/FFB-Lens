@@ -2,8 +2,9 @@ import { parseCount } from '../data/normalize';
 import type { VisibleReel } from '../facebook/extract';
 import { tiktokProfileContext } from './context';
 import { parseTikTokItems, parseTikTokProfileName, visibleTikTokVideo } from './parse';
+import { MAX_SCAN_DURATION_MS, MAX_SCANNED_VIDEOS, parseScanLimit, scanStepLimit, type ScanLimit } from '../browser/scan-limit';
 
-type ScanMessage = { type: 'FFB_START'; scanId: string; maxSteps: number } | { type: 'FFB_STOP'; scanId: string };
+type ScanMessage = { type: 'FFB_START'; scanId: string; maxSteps: ScanLimit } | { type: 'FFB_STOP'; scanId: string };
 type ScanState = { scanId: string; stopped: boolean };
 type ScanWindow = Window & { __ffbLensTikTokScan?: { active: ScanState | null; installed: boolean; accountName: string; metadata: Map<string, VisibleReel> } };
 type Diagnostics = { links: number; recognized: number; withViews: number; withLikes: number; withComments: number; withShares: number; withDates: number; fromBrowser: number; scrollTop: number; scrollHeight: number };
@@ -84,9 +85,12 @@ async function waitForVideos(scan: ScanState) {
   }
 }
 
-async function run(scan: ScanState, maxSteps: number) {
+async function run(scan: ScanState, maxSteps: ScanLimit) {
+  const stepLimit = scanStepLimit(maxSteps);
+  const deadline = maxSteps === 'all' ? Date.now() + MAX_SCAN_DURATION_MS : Number.POSITIVE_INFINITY;
   const seen = new Map<string, VisibleReel>();
   let stale = 0, lastStep = 0;
+  let lastActionScrolled = false, emptyBottomScrolls = 0;
   let reason = 'Đã đạt giới hạn số lần cuộn.';
   let diagnostics: Diagnostics = { links: 0, recognized: 0, withViews: 0, withLikes: 0, withComments: 0, withShares: 0, withDates: 0, fromBrowser: 0, scrollTop: 0, scrollHeight: 0 };
   try {
@@ -96,9 +100,10 @@ async function run(scan: ScanState, maxSteps: number) {
     readHydration();
     window.postMessage({ source: 'FFB_LENS_TIKTOK_CONTENT', type: 'SNAPSHOT_REQUEST' }, location.origin);
     await waitForVideos(scan);
-    for (let step = 0; step <= maxSteps; step++) {
+    for (let step = 0; step <= stepLimit; step++) {
       lastStep = step;
       if (scan.stopped) { reason = 'Đã dừng theo yêu cầu.'; break; }
+      if (Date.now() >= deadline) { reason = 'Đã đạt giới hạn an toàn 30 phút cho một tài khoản.'; break; }
       if (!tiktokProfileContext(location.href)) { reason = 'Đã rời trang hồ sơ TikTok.'; break; }
       const current = collect();
       const target = (document.scrollingElement || document.documentElement) as HTMLElement;
@@ -115,19 +120,28 @@ async function run(scan: ScanState, maxSteps: number) {
         scrollHeight: target.scrollHeight
       };
       const changed: VisibleReel[] = [];
+      let newVideos = 0;
       for (const item of current) {
         const old = seen.get(item.reel_id);
+        if (!old && seen.size >= MAX_SCANNED_VIDEOS) continue;
+        if (!old) newVideos++;
         if (!old || JSON.stringify(old) !== JSON.stringify(item)) { seen.set(item.reel_id, item); changed.push(item); }
       }
       if (changed.length) send(scan.scanId, 'progress', changed, step, '', diagnostics);
-      if (step === maxSteps) break;
+      if (seen.size >= MAX_SCANNED_VIDEOS) { reason = 'Đã đạt giới hạn 1.500 video.'; break; }
+      if (lastActionScrolled) {
+        const atBottom = target.scrollTop + target.clientHeight >= target.scrollHeight - 120;
+        emptyBottomScrolls = atBottom && newVideos === 0 ? emptyBottomScrolls + 1 : 0;
+        if (emptyBottomScrolls >= 3) { reason = 'Đã tới cuối trang và không còn video mới.'; break; }
+      }
+      if (step === stepLimit) break;
       const before = target.scrollTop, height = target.scrollHeight;
       target.scrollBy({ top: Math.max(350, Math.min(target.clientHeight * 0.8, 850)), behavior: 'auto' });
+      lastActionScrolled = true;
       await new Promise(resolve => setTimeout(resolve, 900));
       stale = changed.length === 0 && target.scrollTop === before && target.scrollHeight === height ? stale + 1 : 0;
       send(scan.scanId, 'heartbeat', [], step + 1, '', diagnostics);
       if (stale >= 3) { reason = 'Không còn video mới khi cuộn; có thể đã tới cuối phần nội dung tải được.'; break; }
-      if (seen.size >= 1500) { reason = 'Đã đạt giới hạn 1.500 video.'; break; }
     }
     if (!seen.size) reason = `Không nhận diện được URL video trên hồ sơ (${diagnostics.links} liên kết ứng viên). TikTok có thể đang tải nội dung hoặc đã đổi cấu trúc trang.`;
     send(scan.scanId, 'done', [...seen.values()], lastStep, reason, diagnostics);
@@ -154,7 +168,7 @@ if (!state.installed) {
       if (state.active) state.active.stopped = true;
       const scan = { scanId: message.scanId, stopped: false };
       state.active = scan;
-      void run(scan, Math.max(1, Math.min(100, Math.floor(message.maxSteps))));
+      void run(scan, parseScanLimit(message.maxSteps));
       respond({ ok: true });
     } else if (message?.type === 'FFB_STOP') {
       if (state.active?.scanId === message.scanId) state.active.stopped = true;

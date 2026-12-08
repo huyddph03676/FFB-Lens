@@ -1,7 +1,8 @@
 import { extractVisibleMetrics, isReelsTab, parsePublishedValue, reelIdFromUrl, type VisibleReel } from './extract';
 import { accountNameFromDocument, mostCommonAccountName } from './name';
+import { MAX_SCAN_DURATION_MS, MAX_SCANNED_VIDEOS, parseScanLimit, scanStepLimit, type ScanLimit } from '../browser/scan-limit';
 
-type ScanMessage = { type: 'FFB_START'; scanId: string; maxSteps: number } | { type: 'FFB_STOP'; scanId: string };
+type ScanMessage = { type: 'FFB_START'; scanId: string; maxSteps: ScanLimit } | { type: 'FFB_STOP'; scanId: string };
 type ScanState = { scanId: string; stopped: boolean };
 type ScanWindow = Window & { __ffbLensScan?: { active: ScanState | null; installed: boolean; metadata: Map<string, VisibleReel> } };
 type Diagnostics = { links: number; recognized: number; withViews: number; withLikes: number; withComments: number; withShares: number; withDates: number; fromBrowser: number; scrollTop: number; scrollHeight: number; pagesFetched: number; scrolls: number; paginationReason: string; paginationHttpStatus: number };
@@ -135,7 +136,9 @@ function nextPage(scan: ScanState): Promise<{ status: 'loaded' | 'missing' | 'fa
   });
 }
 
-async function run(scan: ScanState, maxSteps: number) {
+async function run(scan: ScanState, maxSteps: ScanLimit) {
+  const stepLimit = scanStepLimit(maxSteps);
+  const deadline = maxSteps === 'all' ? Date.now() + MAX_SCAN_DURATION_MS : Number.POSITIVE_INFINITY;
   const seen = new Map<string, VisibleReel>();
   let stale = 0;
   let reason = 'Đã đạt giới hạn số bước quét.';
@@ -155,9 +158,10 @@ async function run(scan: ScanState, maxSteps: number) {
     window.postMessage({ source: 'FFB_LENS_CONTENT', type: 'SNAPSHOT_REQUEST' }, location.origin);
     await new Promise(resolve => setTimeout(resolve, 150));
     await waitForReels(scan);
-    for (let step = 0; step <= maxSteps; step++) {
+    for (let step = 0; step <= stepLimit; step++) {
       lastStep = step;
       if (scan.stopped) { reason = 'Đã dừng theo yêu cầu.'; break; }
+      if (Date.now() >= deadline) { reason = 'Đã đạt giới hạn an toàn 30 phút cho một tài khoản.'; break; }
       if (!isReelsTab(location.href)) { reason = 'Đã rời tab Reels.'; break; }
       const changed: VisibleReel[] = [];
       let newReels = 0;
@@ -181,6 +185,7 @@ async function run(scan: ScanState, maxSteps: number) {
       };
       for (const reel of current) {
         const previous = seen.get(reel.reel_id);
+        if (!previous && seen.size >= MAX_SCANNED_VIDEOS) continue;
         if (!previous) newReels++;
         if (!previous || JSON.stringify(previous) !== JSON.stringify(reel)) {
           seen.set(reel.reel_id, reel);
@@ -188,12 +193,13 @@ async function run(scan: ScanState, maxSteps: number) {
         }
       }
       if (changed.length) send(scan.scanId, 'progress', changed, step, '', diagnostics);
+      if (seen.size >= MAX_SCANNED_VIDEOS) { reason = 'Đã đạt giới hạn 1.500 Reel.'; break; }
       if (lastActionScrolled) {
         const atBottom = target.scrollTop + target.clientHeight >= target.scrollHeight - 120;
         emptyBottomScrolls = atBottom && newReels === 0 ? emptyBottomScrolls + 1 : 0;
         if (emptyBottomScrolls >= 3) { reason = 'Đã tới cuối trang và không còn Reel mới.'; break; }
       }
-      if (step === maxSteps) break;
+      if (step === stepLimit) break;
       const page = stopAutoAfterEmpty ? { status: 'missing' as const, reason: 'no_new_reels', added: 0, httpStatus: 0 } : await nextPage(scan);
       if (scan.stopped) { reason = 'Đã dừng theo yêu cầu.'; break; }
       paginationReason = page.reason;
@@ -226,7 +232,6 @@ async function run(scan: ScanState, maxSteps: number) {
       diagnostics.paginationHttpStatus = paginationHttpStatus;
       send(scan.scanId, 'heartbeat', [], step + 1, '', diagnostics);
       if (stale >= 3) { reason = 'Không còn Reel mới khi cuộn; có thể đã tới cuối phần nội dung tải được.'; break; }
-      if (seen.size >= 1500) { reason = 'Đã đạt giới hạn 1.500 Reel.'; break; }
     }
     if (seen.size === 0) reason = `Không nhận diện được URL Reel trên tab (${diagnostics.links} liên kết ứng viên). Facebook có thể đang tải nội dung hoặc đã đổi cấu trúc trang.`;
     else if (![...seen.values()].some(reel => reel.views !== null)) reason += ' Đã thấy Reel nhưng không đọc được số lượt xem; Facebook có thể đã đổi cách hiển thị.';
@@ -254,7 +259,7 @@ if (!state.installed) {
       if (state.active) state.active.stopped = true;
       const scan = { scanId: message.scanId, stopped: false };
       state.active = scan;
-      void run(scan, Math.max(1, Math.min(100, Math.floor(message.maxSteps))));
+      void run(scan, parseScanLimit(message.maxSteps));
       respond({ ok: true });
     } else if (message?.type === 'FFB_STOP') {
       if (state.active?.scanId === message.scanId) {
