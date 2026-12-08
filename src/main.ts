@@ -48,7 +48,7 @@ interface ScanUpdate {
   reels: VisibleReel[];
   step: number;
   reason: string;
-  diagnostics?: { links: number; recognized: number; withViews: number; withLikes: number; withComments: number; withShares: number; withDates: number; fromBrowser: number; scrollTop: number; scrollHeight: number };
+  diagnostics?: { links: number; recognized: number; withViews: number; withLikes: number; withComments: number; withShares: number; withDates: number; fromBrowser: number; scrollTop: number; scrollHeight: number; pagesFetched?: number; scrolls?: number; paginationReason?: string; paginationHttpStatus?: number };
 }
 
 const app = document.querySelector<HTMLDivElement>('#app')!;
@@ -61,7 +61,7 @@ app.innerHTML = `
     <section class="hero">
       <div class="eyebrow">FACEBOOK REELS / TIKTOK VIDEOS</div>
       <h1>Phân tích video<br><em>ngay trên trang.</em></h1>
-      <p>Mở mục Reels Facebook hoặc hồ sơ TikTok, bấm Quét để cuộn và xếp hạng video đã tải.</p>
+      <p>Mở mục Reels Facebook hoặc hồ sơ TikTok, bấm Quét để tải và xếp hạng video.</p>
     </section>
     <section class="import-card page-workspace">
       <details class="section-panel disclosure" data-panel="workspace" open>
@@ -70,7 +70,7 @@ app.innerHTML = `
       <input id="page-url" type="url" placeholder="https://www.tiktok.com/@username" spellcheck="false" />
       <div class="page-actions"><button id="detect-page" class="button ghost" type="button">Nhận tài khoản từ tab</button><a id="open-page" class="button ghost" target="_blank" rel="noopener noreferrer" hidden>Mở mục Reels ↗</a></div>
       <p id="page-status" class="field-help">Mở mục Reels Facebook hoặc hồ sơ TikTok rồi bấm biểu tượng FFB Lens.</p>
-      <div class="scan-controls"><label class="control"><span>GIỚI HẠN LẦN CUỘN</span><select id="scan-steps"><option value="10">10 lần</option><option value="30" selected>30 lần</option><option value="60">60 lần</option><option value="100">100 lần</option></select></label><button id="scan-start" class="button primary" type="button">Quét video trên tab</button><button id="scan-stop" class="button ghost" type="button" disabled>Dừng</button></div>
+      <div class="scan-controls"><label class="control"><span>GIỚI HẠN BƯỚC QUÉT</span><select id="scan-steps"><option value="10">10 bước</option><option value="30" selected>30 bước</option><option value="60">60 bước</option><option value="100">100 bước</option></select></label><button id="scan-start" class="button primary" type="button">Quét video trên tab</button><button id="scan-stop" class="button ghost" type="button" disabled>Dừng</button></div>
       <div id="scan-status" class="scan-status" role="status" aria-live="polite">Chưa quét. Chrome sẽ hỏi quyền đọc Facebook hoặc TikTok khi bạn bấm Quét lần đầu.</div>
       <details class="cover-card disclosure" data-panel="cover">
         <summary>Ảnh bìa Reel đang mở</summary>
@@ -512,7 +512,8 @@ async function runInjectedScan(tabId: number, pageUrl: string, platform: ScanPla
   scanStarting = false;
   el<HTMLInputElement>('page-url').value = pageUrl;
   updatePageContext();
-  setScanStatus(`Đang đọc video hiển thị và cuộn tab ${platform === 'tiktok' ? 'TikTok' : 'Facebook'}…`, `Reading visible videos and scrolling the ${platform === 'tiktok' ? 'TikTok' : 'Facebook'} tab…`);
+  setScanStatus(platform === 'tiktok' ? 'Đang đọc và cuộn tab TikTok…' : 'Đang đọc Reel và tải thêm trang trên Facebook…',
+    platform === 'tiktok' ? 'Reading and scrolling the TikTok tab…' : 'Reading Reels and loading more Facebook pages…');
   scanButtons(true);
   try { await chrome.tabs.sendMessage(tabId, { type: 'FFB_START', scanId: scan.id, maxSteps }); }
   catch (error) {
@@ -555,7 +556,7 @@ async function startScan() {
 async function stopScan() {
   const scan = activeScan;
   if (!scan || typeof chrome === 'undefined' || !chrome.tabs) return;
-  setScanStatus('Đang dừng sau bước cuộn hiện tại…', 'Stopping after the current scroll step…');
+  setScanStatus('Đang dừng sau bước quét hiện tại…', 'Stopping after the current scan step…');
   try { await chrome.tabs.sendMessage(scan.tabId, { type: 'FFB_STOP', scanId: scan.id }); }
   catch {
     activeScan = null;
@@ -654,6 +655,29 @@ async function stopBatchScan() {
   if (activeScan) await stopScan();
 }
 
+function paginationLabel(reason: string | undefined, httpStatus: number | undefined, language: Language): string {
+  if (reason === 'http_error' && Number.isInteger(httpStatus) && httpStatus! >= 100 && httpStatus! <= 599)
+    return language === 'vi' ? `Facebook trả HTTP ${httpStatus}` : `Facebook returned HTTP ${httpStatus}`;
+  const labels: Record<string, [string, string]> = {
+    checking: ['đang kiểm tra', 'checking'], active: ['đã nhận trang mới', 'loading pages'],
+    no_graphql: ['không thấy GraphQL', 'no GraphQL response'],
+    no_reel_list: ['không thấy phản hồi danh sách Reel', 'no Reel list response'],
+    no_cursor: ['không thấy cursor', 'no cursor'],
+    no_template: ['không nhận diện được mẫu request', 'request template not recognized'],
+    end: ['đã hết trang', 'end of list'],
+    invalid_response: ['phản hồi trang mới không hợp lệ', 'invalid next-page response'],
+    request_failed: ['request trang mới thất bại', 'next-page request failed'],
+    cursor_repeated: ['cursor bị lặp', 'repeated cursor'],
+    timeout: ['request quá thời gian', 'request timed out'],
+    network_error: ['lỗi mạng khi tải trang', 'network error while loading page'],
+    response_too_large: ['phản hồi quá lớn', 'response too large'],
+    context_changed: ['đã đổi tài khoản đang xem', 'account changed'],
+    cancelled: ['request đã bị dừng', 'request was cancelled'],
+    no_new_reels: ['hai trang liên tiếp không có Reel mới', 'two pages without new Reels']
+  };
+  return (labels[reason || 'checking'] || labels.checking)[language === 'vi' ? 0 : 1];
+}
+
 function handleScanUpdate(message: ScanUpdate, sender: { tab?: { id?: number } }) {
   const scan = activeScan;
   if (!scan || message?.type !== 'FFB_SCAN_UPDATE' || message.scanId !== scan.id || sender.tab?.id !== scan.tabId) return;
@@ -675,19 +699,23 @@ function handleScanUpdate(message: ScanUpdate, sender: { tab?: { id?: number } }
   }
   if (message.phase === 'progress' || message.phase === 'heartbeat') {
     const d = message.diagnostics;
-    const detailVi = d ? ` · ${d.fromBrowser} từ ${scan.platform === 'tiktok' ? 'TikTok' : 'Facebook'} · views ${d.withViews}, likes ${d.withLikes}, comments ${d.withComments}, shares ${d.withShares ?? 0}, ngày ${d.withDates}` : '';
-    const detailEn = d ? ` · ${d.fromBrowser} from ${scan.platform === 'tiktok' ? 'TikTok' : 'Facebook'} · views ${d.withViews}, likes ${d.withLikes}, comments ${d.withComments}, shares ${d.withShares ?? 0}, dates ${d.withDates}` : '';
-    setScanStatus(`Đang quét: ${scan.seen.size} video nhận diện · ${message.step} lần cuộn${detailVi}.`, `Scanning: ${scan.seen.size} videos found · ${message.step} scrolls${detailEn}.`);
+    const detailVi = d ? ` · ${d.fromBrowser} từ ${scan.platform === 'tiktok' ? 'TikTok' : 'Facebook'} · views ${d.withViews}, likes ${d.withLikes}, comments ${d.withComments}, shares ${d.withShares ?? 0}, ngày ${d.withDates}${scan.platform === 'facebook' ? ` · tự tải: ${paginationLabel(d.paginationReason, d.paginationHttpStatus, 'vi')}` : ''}` : '';
+    const detailEn = d ? ` · ${d.fromBrowser} from ${scan.platform === 'tiktok' ? 'TikTok' : 'Facebook'} · views ${d.withViews}, likes ${d.withLikes}, comments ${d.withComments}, shares ${d.withShares ?? 0}, dates ${d.withDates}${scan.platform === 'facebook' ? ` · page loading: ${paginationLabel(d.paginationReason, d.paginationHttpStatus, 'en')}` : ''}` : '';
+    const effortVi = scan.platform === 'facebook' ? `${message.step} bước (${d?.pagesFetched ?? 0} trang tự tải, ${d?.scrolls ?? 0} lần cuộn)` : `${message.step} lần cuộn`;
+    const effortEn = scan.platform === 'facebook' ? `${message.step} steps (${d?.pagesFetched ?? 0} pages requested, ${d?.scrolls ?? 0} scrolls)` : `${message.step} scrolls`;
+    setScanStatus(`Đang quét: ${scan.seen.size} video nhận diện · ${effortVi}${detailVi}.`, `Scanning: ${scan.seen.size} videos found · ${effortEn}${detailEn}.`);
   } else if (message.phase === 'done' || message.phase === 'error') {
     activeScan = null;
     scanFinalizing = true;
     scanButtons(false);
     void ingestQueue.then(() => {
       const d = message.diagnostics;
-      const detailVi = d ? ` Bước cuối: ${d.links} liên kết ứng viên, ${d.fromBrowser} video từ ${scan.platform === 'tiktok' ? 'TikTok' : 'Facebook'}; views ${d.withViews}, likes ${d.withLikes}, comments ${d.withComments}, shares ${d.withShares ?? 0}, ngày ${d.withDates}.` : '';
-      const detailEn = d ? ` Final step: ${d.links} candidate links, ${d.fromBrowser} videos from ${scan.platform === 'tiktok' ? 'TikTok' : 'Facebook'}; views ${d.withViews}, likes ${d.withLikes}, comments ${d.withComments}, shares ${d.withShares ?? 0}, dates ${d.withDates}.` : '';
+      const paginationVi = scan.platform === 'facebook' ? ` ${d?.pagesFetched ?? 0} trang tự tải, ${d?.scrolls ?? 0} lần cuộn; tự tải: ${paginationLabel(d?.paginationReason, d?.paginationHttpStatus, 'vi')}.` : '';
+      const paginationEn = scan.platform === 'facebook' ? ` ${d?.pagesFetched ?? 0} pages requested, ${d?.scrolls ?? 0} scrolls; page loading: ${paginationLabel(d?.paginationReason, d?.paginationHttpStatus, 'en')}.` : '';
+      const detailVi = d ? ` Bước cuối: ${d.links} liên kết ứng viên, ${d.fromBrowser} video từ ${scan.platform === 'tiktok' ? 'TikTok' : 'Facebook'}; views ${d.withViews}, likes ${d.withLikes}, comments ${d.withComments}, shares ${d.withShares ?? 0}, ngày ${d.withDates}.${paginationVi}` : '';
+      const detailEn = d ? ` Final step: ${d.links} candidate links, ${d.fromBrowser} videos from ${scan.platform === 'tiktok' ? 'TikTok' : 'Facebook'}; views ${d.withViews}, likes ${d.withLikes}, comments ${d.withComments}, shares ${d.withShares ?? 0}, dates ${d.withDates}.${paginationEn}` : '';
       if (scan.ingestError) setScanStatus(scan.ingestError, translateError(scan.ingestError, 'en'));
-      else setScanStatus(`${message.phase === 'error' ? 'Quét lỗi' : 'Đã quét'}: ${scan.seen.size} video nhận diện.${detailVi} ${message.reason} Kết quả chỉ phản ánh phần tab đã tải.`, `${message.phase === 'error' ? 'Scan failed' : 'Scan complete'}: ${scan.seen.size} videos found.${detailEn} ${translateError(message.reason, 'en')} Results cover only content loaded in the tab.`);
+      else setScanStatus(`${message.phase === 'error' ? 'Quét lỗi' : 'Đã quét'}: ${scan.seen.size} video nhận diện.${detailVi} ${message.reason} Kết quả chỉ phản ánh phần đã quét.`, `${message.phase === 'error' ? 'Scan failed' : 'Scan complete'}: ${scan.seen.size} videos found.${detailEn} ${translateError(message.reason, 'en')} Results cover only content reached during the scan.`);
     }).catch(error => {
       scan.ingestError = error instanceof Error ? error.message : 'Không lưu được kết quả quét.';
       setScanStatus(scan.ingestError, translateError(scan.ingestError, 'en'));

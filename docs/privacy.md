@@ -1,12 +1,12 @@
 # Privacy Policy — FFB Lens
 
-Updated December 6, 2026. Applies to FFB Lens extension version 0.9.9.
+Updated December 8, 2026. Applies to FFB Lens extension version 0.9.10.
 
 ## Data processed
 
-- When a user clicks **Scan videos on tab** on a Page or profile Reels tab, the extension reloads that tab once, reads Reel cards, and observes GraphQL responses Facebook has already loaded in it. It retains the account display name when available, account and Reel URLs, captions, posted dates, views, likes, comments, and shares when available in the response. It scrolls within the selected limit and can also read a CSV file chosen by the user. Normalized data is stored in Chrome IndexedDB on the device.
-- When the user starts **Rescan saved accounts**, the extension selects only saved accounts on the chosen platform, opens one active tab for each account in turn, reads and saves the available video data within the selected scroll limit, then closes that tab. The user can stop the queue. Accounts without a valid profile URL are skipped.
-- The account URL provides context for scanned Reels and CSV rows missing `page_url`. The extension does not make its own Facebook endpoint requests or read cookies, passwords, or content outside the tab selected by the user or tabs it creates for a user-started batch scan. GraphQL responses are processed temporarily to extract the Reel fields above; raw responses are not stored.
+- When a user clicks **Scan videos on tab** on a Page or profile Reels tab, the extension reloads that tab once, reads Reel cards, and observes GraphQL responses Facebook loads in it. If it recognizes a Reel list response and a usable pagination cursor, it may request subsequent list pages from Facebook using the same tab's browser session. If this does not work, it continues by scrolling. Each requested page or scroll uses one step of the selected limit. It retains the account display name when available, account and Reel URLs, captions, posted dates, views, likes, comments, and shares when available. A user-selected CSV can also be read. Normalized data is stored in Chrome IndexedDB on the device.
+- When the user starts **Rescan saved accounts**, the extension selects only saved accounts on the chosen platform, opens one active tab for each account in turn, reads and saves the available video data within the selected step limit, then closes that tab. The user can stop the queue. Accounts without a valid profile URL are skipped.
+- The account URL provides context for scanned Reels and CSV rows missing `page_url`. Request parameters needed for Facebook Reel pagination are held only in the tab's memory during the scan. The browser handles its own same-origin session cookies; the extension does not read or store cookies, passwords, or content outside the selected tab or tabs it creates for a user-started batch scan. Raw GraphQL responses and request parameters are not saved to IndexedDB or sent to an FFB Lens server.
 - Named account groups and their account memberships are stored in a separate local IndexedDB object store. A group can contain Facebook and TikTok accounts. Selecting a group filters rankings or narrows a user-started batch scan; group data is not sent to a server or included in video exports.
 - User-selected used marks are stored by video identity in a separate local IndexedDB object store. Rescanning updates video metrics without changing these marks. The marks can filter rankings and are included as a `used` column in CSV/XLSX exports; importing `used=1` restores a mark. Deleting a video does not erase its mark, so restoring or rescanning that video retains the status.
 - Before a user-confirmed video deletion, the extension stores one local backup of the deleted videos. **Restore last deletion** merges that backup with current records and removes the backup. A later deletion replaces the previous backup. The backup is not uploaded or included in exports.
@@ -29,6 +29,6 @@ Users can export displayed videos, all saved videos, one group, or one account a
 
 ## Limitations
 
-Results reflect only videos loaded and recognized during scans, plus imported video data. Facebook metrics may be rounded or missing. Automated collection must comply with Meta's terms and the user's access rights.
+Results reflect only videos reached and recognized during scans, plus imported video data. Facebook metrics may be rounded or missing. Automated collection must comply with Meta's terms and the user's access rights.
 
 If a future version changes how data is processed or shared, this policy and the notice in the extension must be updated before release.

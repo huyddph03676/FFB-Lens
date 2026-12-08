@@ -4,7 +4,7 @@ import { accountNameFromDocument, mostCommonAccountName } from './name';
 type ScanMessage = { type: 'FFB_START'; scanId: string; maxSteps: number } | { type: 'FFB_STOP'; scanId: string };
 type ScanState = { scanId: string; stopped: boolean };
 type ScanWindow = Window & { __ffbLensScan?: { active: ScanState | null; installed: boolean; metadata: Map<string, VisibleReel> } };
-type Diagnostics = { links: number; recognized: number; withViews: number; withLikes: number; withComments: number; withShares: number; withDates: number; fromBrowser: number; scrollTop: number; scrollHeight: number };
+type Diagnostics = { links: number; recognized: number; withViews: number; withLikes: number; withComments: number; withShares: number; withDates: number; fromBrowser: number; scrollTop: number; scrollHeight: number; pagesFetched: number; scrolls: number; paginationReason: string; paginationHttpStatus: number };
 
 declare const chrome: {
   runtime: {
@@ -113,12 +113,42 @@ async function waitForReels(scan: ScanState): Promise<void> {
   }
 }
 
+function nextPage(scan: ScanState): Promise<{ status: 'loaded' | 'missing' | 'failed'; reason: string; added: number; httpStatus: number }> {
+  return new Promise(resolve => {
+    const requestId = crypto.randomUUID();
+    const timeout = setTimeout(() => finish('failed', 'request_failed'), 14_000);
+    function finish(status: 'loaded' | 'missing' | 'failed', reason: string, added = 0, httpStatus = 0) {
+      clearTimeout(timeout);
+      window.removeEventListener('message', receive);
+      resolve({ status, reason, added, httpStatus });
+    }
+    function receive(event: MessageEvent) {
+      if (event.source !== window || event.origin !== location.origin || event.data?.source !== 'FFB_LENS_OBSERVER' ||
+        event.data.type !== 'PAGINATION_RESULT' || event.data.scanId !== scan.scanId || event.data.requestId !== requestId) return;
+      const status = event.data.status;
+      finish(status === 'loaded' || status === 'missing' ? status : 'failed',
+        typeof event.data.reason === 'string' ? event.data.reason : 'request_failed', Number(event.data.added) || 0,
+        Number.isInteger(event.data.httpStatus) && event.data.httpStatus >= 100 && event.data.httpStatus <= 599 ? event.data.httpStatus : 0);
+    }
+    window.addEventListener('message', receive);
+    window.postMessage({ source: 'FFB_LENS_CONTENT', type: 'PAGINATION_NEXT', scanId: scan.scanId, requestId }, location.origin);
+  });
+}
+
 async function run(scan: ScanState, maxSteps: number) {
   const seen = new Map<string, VisibleReel>();
   let stale = 0;
-  let reason = 'Đã đạt giới hạn số lần cuộn.';
+  let reason = 'Đã đạt giới hạn số bước quét.';
   let lastStep = 0;
-  let diagnostics: Diagnostics = { links: 0, recognized: 0, withViews: 0, withLikes: 0, withComments: 0, withShares: 0, withDates: 0, fromBrowser: 0, scrollTop: 0, scrollHeight: 0 };
+  let pagesFetched = 0;
+  let scrolls = 0;
+  let stopAutoAfterEmpty = false;
+  let paginationReason = 'checking';
+  let paginationHttpStatus = 0;
+  let emptyPages = 0;
+  let lastActionScrolled = false;
+  let emptyBottomScrolls = 0;
+  let diagnostics: Diagnostics = { links: 0, recognized: 0, withViews: 0, withLikes: 0, withComments: 0, withShares: 0, withDates: 0, fromBrowser: 0, scrollTop: 0, scrollHeight: 0, pagesFetched, scrolls, paginationReason, paginationHttpStatus };
   try {
     if (!isReelsTab(location.href)) throw new Error('Chỉ quét khi tab đang ở mục Reels của một Page.');
     state.metadata.clear();
@@ -130,6 +160,7 @@ async function run(scan: ScanState, maxSteps: number) {
       if (scan.stopped) { reason = 'Đã dừng theo yêu cầu.'; break; }
       if (!isReelsTab(location.href)) { reason = 'Đã rời tab Reels.'; break; }
       const changed: VisibleReel[] = [];
+      let newReels = 0;
       const current = collect();
       const target = scrollTarget();
       diagnostics = {
@@ -142,22 +173,57 @@ async function run(scan: ScanState, maxSteps: number) {
         withDates: current.filter(reel => reel.published_at !== null).length,
         fromBrowser: state.metadata.size,
         scrollTop: target.scrollTop,
-        scrollHeight: target.scrollHeight
+        scrollHeight: target.scrollHeight,
+        pagesFetched,
+        scrolls,
+        paginationReason,
+        paginationHttpStatus
       };
       for (const reel of current) {
         const previous = seen.get(reel.reel_id);
+        if (!previous) newReels++;
         if (!previous || JSON.stringify(previous) !== JSON.stringify(reel)) {
           seen.set(reel.reel_id, reel);
           changed.push(reel);
         }
       }
       if (changed.length) send(scan.scanId, 'progress', changed, step, '', diagnostics);
+      if (lastActionScrolled) {
+        const atBottom = target.scrollTop + target.clientHeight >= target.scrollHeight - 120;
+        emptyBottomScrolls = atBottom && newReels === 0 ? emptyBottomScrolls + 1 : 0;
+        if (emptyBottomScrolls >= 3) { reason = 'Đã tới cuối trang và không còn Reel mới.'; break; }
+      }
       if (step === maxSteps) break;
-      const before = target.scrollTop;
-      const height = target.scrollHeight;
-      target.scrollBy({ top: Math.max(350, Math.min(target.clientHeight * 0.8, 850)), behavior: 'auto' });
-      await new Promise(resolve => setTimeout(resolve, 900));
-      stale = changed.length === 0 && target.scrollTop === before && target.scrollHeight === height ? stale + 1 : 0;
+      const page = stopAutoAfterEmpty ? { status: 'missing' as const, reason: 'no_new_reels', added: 0, httpStatus: 0 } : await nextPage(scan);
+      if (scan.stopped) { reason = 'Đã dừng theo yêu cầu.'; break; }
+      paginationReason = page.reason;
+      paginationHttpStatus = page.httpStatus;
+      if (page.reason === 'end') {
+        diagnostics.paginationReason = 'end';
+        reason = 'Facebook báo đã hết danh sách Reel.';
+        break;
+      }
+      if (page.status === 'loaded') {
+        lastActionScrolled = false;
+        emptyBottomScrolls = 0;
+        pagesFetched++;
+        emptyPages = page.added === 0 ? emptyPages + 1 : 0;
+        if (emptyPages >= 2) { stopAutoAfterEmpty = true; paginationReason = 'no_new_reels'; }
+        stale = 0;
+        await new Promise(resolve => setTimeout(resolve, 150));
+      } else {
+        lastActionScrolled = true;
+        const before = target.scrollTop;
+        const height = target.scrollHeight;
+        target.scrollBy({ top: Math.max(350, Math.min(target.clientHeight * 0.8, 850)), behavior: 'auto' });
+        scrolls++;
+        await new Promise(resolve => setTimeout(resolve, 900));
+        stale = changed.length === 0 && target.scrollTop === before && target.scrollHeight === height ? stale + 1 : 0;
+      }
+      diagnostics.pagesFetched = pagesFetched;
+      diagnostics.scrolls = scrolls;
+      diagnostics.paginationReason = paginationReason;
+      diagnostics.paginationHttpStatus = paginationHttpStatus;
       send(scan.scanId, 'heartbeat', [], step + 1, '', diagnostics);
       if (stale >= 3) { reason = 'Không còn Reel mới khi cuộn; có thể đã tới cuối phần nội dung tải được.'; break; }
       if (seen.size >= 1500) { reason = 'Đã đạt giới hạn 1.500 Reel.'; break; }
@@ -168,6 +234,7 @@ async function run(scan: ScanState, maxSteps: number) {
   } catch (error) {
     send(scan.scanId, 'error', [], lastStep, error instanceof Error ? error.message : 'Không thể đọc tab Reels.', diagnostics);
   } finally {
+    window.postMessage({ source: 'FFB_LENS_CONTENT', type: 'PAGINATION_CANCEL', scanId: scan.scanId }, location.origin);
     if (state.active === scan) state.active = null;
   }
 }
@@ -190,7 +257,10 @@ if (!state.installed) {
       void run(scan, Math.max(1, Math.min(100, Math.floor(message.maxSteps))));
       respond({ ok: true });
     } else if (message?.type === 'FFB_STOP') {
-      if (state.active?.scanId === message.scanId) state.active.stopped = true;
+      if (state.active?.scanId === message.scanId) {
+        state.active.stopped = true;
+        window.postMessage({ source: 'FFB_LENS_CONTENT', type: 'PAGINATION_CANCEL', scanId: message.scanId }, location.origin);
+      }
       respond({ ok: true });
     }
   });
