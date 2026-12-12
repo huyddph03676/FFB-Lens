@@ -137,7 +137,8 @@ if (!page.__ffbLensObserverInstalled) {
     let timedOut = false;
     const timeout = setTimeout(() => { timedOut = true; controller.abort(); }, 12_000);
     try {
-      await new Promise(resolve => setTimeout(resolve, 1_000));
+      // Keep requests sequential, but do not add a full second after every response.
+      await new Promise(resolve => setTimeout(resolve, 250));
       if (controller.signal.aborted) { fail(timedOut ? 'timeout' : 'cancelled'); return; }
       const response = await Reflect.apply(originalFetch, window, [template.url, {
         method: 'POST', headers: template.headers, body, credentials: 'same-origin', signal: controller.signal

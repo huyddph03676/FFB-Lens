@@ -114,6 +114,19 @@ async function waitForReels(scan: ScanState): Promise<void> {
   }
 }
 
+async function waitForScrollResults(scan: ScanState, seen: Map<string, VisibleReel>): Promise<void> {
+  const started = Date.now();
+  while (!scan.stopped && Date.now() - started < 900) {
+    await new Promise(resolve => setTimeout(resolve, 100));
+    if (Date.now() - started < 300) continue;
+    if ([...state.metadata.keys()].some(id => !seen.has(id))) return;
+    for (const link of Array.from(document.querySelectorAll<HTMLAnchorElement>('a[href*="/reel/"], a[href*="/reels/"], a[href*="/videos/"]'))) {
+      const id = reelIdFromUrl(link.href);
+      if (id && !seen.has(id)) return;
+    }
+  }
+}
+
 function nextPage(scan: ScanState): Promise<{ status: 'loaded' | 'missing' | 'failed'; reason: string; added: number; httpStatus: number }> {
   return new Promise(resolve => {
     const requestId = crypto.randomUUID();
@@ -216,14 +229,13 @@ async function run(scan: ScanState, maxSteps: ScanLimit) {
         emptyPages = page.added === 0 ? emptyPages + 1 : 0;
         if (emptyPages >= 2) { stopAutoAfterEmpty = true; paginationReason = 'no_new_reels'; }
         stale = 0;
-        await new Promise(resolve => setTimeout(resolve, 150));
       } else {
         lastActionScrolled = true;
         const before = target.scrollTop;
         const height = target.scrollHeight;
         target.scrollBy({ top: Math.max(350, Math.min(target.clientHeight * 0.8, 850)), behavior: 'auto' });
         scrolls++;
-        await new Promise(resolve => setTimeout(resolve, 900));
+        await waitForScrollResults(scan, seen);
         stale = changed.length === 0 && target.scrollTop === before && target.scrollHeight === height ? stale + 1 : 0;
       }
       diagnostics.pagesFetched = pagesFetched;
