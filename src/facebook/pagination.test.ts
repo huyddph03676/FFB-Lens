@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { nextReelsRequestBody, reelsPageInfo } from './pagination';
+import { hasReelsCursorVariable, nextReelsRequestBody, reelsPageInfo } from './pagination';
 
 describe('Facebook Reel request pagination', () => {
   it('reads the cursor from the Reel connection in a GraphQL response', () => {
@@ -16,6 +16,12 @@ describe('Facebook Reel request pagination', () => {
       edges: [], page_info: { end_cursor: null, has_next_page: false }
     } } }))).toEqual({ cursor: null, hasNext: false });
     expect(reelsPageInfo(JSON.stringify({ data: { viewer: { id: '123' } } }))).toBeNull();
+  });
+
+  it('keeps scrolling available when Facebook says there is another page but omits its cursor', () => {
+    expect(reelsPageInfo(JSON.stringify({ data: { aggregated_fb_shorts: {
+      edges: [{ node: { id: '123' } }], page_info: { end_cursor: null, has_next_page: true }
+    } } }))).toEqual({ cursor: null, hasNext: true });
   });
 
   it('reads page_info delivered as a deferred GraphQL patch', () => {
@@ -39,5 +45,8 @@ describe('Facebook Reel request pagination', () => {
     const body = new URLSearchParams({ doc_id: '4242', variables: JSON.stringify({ pageID: '42' }) }).toString();
     expect(nextReelsRequestBody(body, 'opaque-cursor')).toBeNull();
     expect(nextReelsRequestBody('variables=%7Binvalid', 'opaque-cursor')).toBeNull();
+    expect(hasReelsCursorVariable(body)).toBe(false);
+    expect(hasReelsCursorVariable('variables=%7Binvalid')).toBe(false);
+    expect(hasReelsCursorVariable(new URLSearchParams({ variables: JSON.stringify({ pageID: '42', after: null }) }).toString())).toBe(true);
   });
 });

@@ -38,7 +38,8 @@ export function reelsPageInfo(body: string): ReelsPageInfo | null {
     const info = object(connection?.page_info) || patch;
     if (!info || typeof info.has_next_page !== 'boolean') continue;
     const cursor = typeof info.end_cursor === 'string' && info.end_cursor.length < 4000 ? info.end_cursor : null;
-    const result = { cursor, hasNext: info.has_next_page && !!cursor };
+    // A missing cursor does not mean the list ended. The scanner can still scroll.
+    const result = { cursor, hasNext: info.has_next_page };
     found = result;
   }
   return found;
@@ -57,6 +58,15 @@ function updateCursor(value: unknown, cursor: string, depth = 0): boolean {
     if (updateCursor(child, cursor, depth + 1)) return true;
   }
   return false;
+}
+
+/** A list response may control pagination only when its request has a cursor field. */
+export function hasReelsCursorVariable(body: string): boolean {
+  if (body.length > 100_000) return false;
+  const raw = new URLSearchParams(body).get('variables');
+  if (!raw) return false;
+  try { return updateCursor(JSON.parse(raw), '__ffb_lens_cursor_probe__'); }
+  catch { return false; }
 }
 
 /** Reuse only a request that already declares a pagination variable. */

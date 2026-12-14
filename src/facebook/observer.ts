@@ -1,7 +1,7 @@
 import { isReelsTab, type VisibleReel } from './extract';
 import { parsePageReelsResponse } from './graph';
 import { facebookReelsContext } from './context';
-import { nextReelsRequestBody, reelsPageInfo, type ReelsPageInfo } from './pagination';
+import { hasReelsCursorVariable, nextReelsRequestBody, reelsPageInfo, type ReelsPageInfo } from './pagination';
 
 type RequestTemplate = { url: string; body: string; headers: [string, string][] };
 
@@ -78,9 +78,12 @@ if (!page.__ffbLensObserverInstalled) {
     reelResponses++;
     const info = reelsPageInfo(body);
     if (!info) return;
+    // Other Reel queries can finish before the main list and report their own
+    // page_info. Do not let those responses replace the list's cursor or end.
+    if (!candidate || !hasReelsCursorVariable(candidate.body)) return;
     pageInfo = info;
     if (info.cursor && info.cursor !== failedCursor) { failedCursor = ''; failedReason = ''; failedHttpStatus = 0; }
-    requestTemplate = candidate && info.hasNext && nextReelsRequestBody(candidate.body, info.cursor!) ? candidate : null;
+    requestTemplate = candidate && info.hasNext && info.cursor && nextReelsRequestBody(candidate.body, info.cursor) ? candidate : null;
     if (templateExpiry) clearTimeout(templateExpiry);
     templateExpiry = requestTemplate && !paginationScanId ? setTimeout(clearTemplate, 30_000) : null;
   }
@@ -105,7 +108,7 @@ if (!page.__ffbLensObserverInstalled) {
     const template = requestTemplate;
     if (!isReelsTab(location.href) || !template || !pageInfo?.hasNext || !pageInfo.cursor) {
       const reason = !graphResponses ? 'no_graphql' : !reelResponses ? 'no_reel_list' : !pageInfo ? 'no_cursor' :
-        !pageInfo.hasNext ? 'end' : 'no_template';
+        !pageInfo.hasNext ? 'end' : !pageInfo.cursor ? 'no_cursor' : 'no_template';
       answer('missing', reason);
       return;
     }

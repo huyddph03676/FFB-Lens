@@ -119,6 +119,7 @@ function rewindToFirstReels(): boolean {
 async function waitForFirstReels(scan: ScanState): Promise<void> {
   const started = Date.now();
   const deadline = started + 15_000;
+  let firstMetadataAt = 0;
   let lastGrid = '';
   let gridChangedAt = started;
   while (!scan.stopped && Date.now() < deadline) {
@@ -128,7 +129,10 @@ async function waitForFirstReels(scan: ScanState): Promise<void> {
       .map(link => reelIdFromUrl(link.href)).filter(Boolean).join(',');
     if (moved || grid !== lastGrid) { lastGrid = grid; gridChangedAt = now; }
     if (grid && now - started >= 1_000 && now - gridChangedAt >= 500) return;
-    if (state.metadata.size && now - started >= 2_500) return;
+    if (state.metadata.size) {
+      if (!firstMetadataAt) firstMetadataAt = now;
+      if (now - firstMetadataAt >= 2_000) return;
+    }
     await new Promise(resolve => setTimeout(resolve, 100));
   }
 }
@@ -183,7 +187,23 @@ async function run(scan: ScanState, maxSteps: ScanLimit) {
   let emptyPages = 0;
   let lastActionScrolled = false;
   let emptyBottomScrolls = 0;
+  let needsFinalSnapshot = true;
   let diagnostics: Diagnostics = { links: 0, recognized: 0, withViews: 0, withLikes: 0, withComments: 0, withShares: 0, withDates: 0, fromBrowser: 0, scrollTop: 0, scrollHeight: 0, pagesFetched, scrolls, paginationReason, paginationHttpStatus };
+  const record = (reels: VisibleReel[], step: number): { newReels: number; changed: number } => {
+    const changed: VisibleReel[] = [];
+    let newReels = 0;
+    for (const reel of reels) {
+      const previous = seen.get(reel.reel_id);
+      if (!previous && seen.size >= MAX_SCANNED_VIDEOS) continue;
+      if (!previous) newReels++;
+      if (!previous || JSON.stringify(previous) !== JSON.stringify(reel)) {
+        seen.set(reel.reel_id, reel);
+        changed.push(reel);
+      }
+    }
+    if (changed.length) send(scan.scanId, 'progress', changed, step, '', diagnostics);
+    return { newReels, changed: changed.length };
+  };
   try {
     if (!isReelsTab(location.href)) throw new Error('Chỉ quét khi tab đang ở mục Reels của một Page.');
     state.metadata.clear();
@@ -196,9 +216,8 @@ async function run(scan: ScanState, maxSteps: ScanLimit) {
       if (scan.stopped) { reason = 'Đã dừng theo yêu cầu.'; break; }
       if (Date.now() >= deadline) { reason = 'Đã đạt giới hạn an toàn 30 phút cho một tài khoản.'; break; }
       if (!isReelsTab(location.href)) { reason = 'Đã rời tab Reels.'; break; }
-      const changed: VisibleReel[] = [];
-      let newReels = 0;
       const current = collect();
+      needsFinalSnapshot = false;
       const target = scrollTarget();
       diagnostics = {
         links: document.querySelectorAll('a[href*="/reel/"], a[href*="/reels/"], a[href*="/videos/"]').length,
@@ -216,16 +235,7 @@ async function run(scan: ScanState, maxSteps: ScanLimit) {
         paginationReason,
         paginationHttpStatus
       };
-      for (const reel of current) {
-        const previous = seen.get(reel.reel_id);
-        if (!previous && seen.size >= MAX_SCANNED_VIDEOS) continue;
-        if (!previous) newReels++;
-        if (!previous || JSON.stringify(previous) !== JSON.stringify(reel)) {
-          seen.set(reel.reel_id, reel);
-          changed.push(reel);
-        }
-      }
-      if (changed.length) send(scan.scanId, 'progress', changed, step, '', diagnostics);
+      const { newReels, changed } = record(current, step);
       if (seen.size >= MAX_SCANNED_VIDEOS) { reason = 'Đã đạt giới hạn 1.500 Reel.'; break; }
       if (lastActionScrolled) {
         const atBottom = target.scrollTop + target.clientHeight >= target.scrollHeight - 120;
@@ -234,6 +244,7 @@ async function run(scan: ScanState, maxSteps: ScanLimit) {
       }
       if (step === stepLimit) break;
       const page = stopAutoAfterEmpty ? { status: 'missing' as const, reason: 'no_new_reels', added: 0, httpStatus: 0 } : await nextPage(scan);
+      needsFinalSnapshot = true;
       if (scan.stopped) { reason = 'Đã dừng theo yêu cầu.'; break; }
       paginationReason = page.reason;
       paginationHttpStatus = page.httpStatus;
@@ -256,7 +267,7 @@ async function run(scan: ScanState, maxSteps: ScanLimit) {
         target.scrollBy({ top: Math.max(350, Math.min(target.clientHeight * 0.8, 850)), behavior: 'auto' });
         scrolls++;
         await waitForScrollResults(scan, seen);
-        stale = changed.length === 0 && target.scrollTop === before && target.scrollHeight === height ? stale + 1 : 0;
+        stale = changed === 0 && target.scrollTop === before && target.scrollHeight === height ? stale + 1 : 0;
       }
       diagnostics.pagesFetched = pagesFetched;
       diagnostics.scrolls = scrolls;
@@ -264,6 +275,27 @@ async function run(scan: ScanState, maxSteps: ScanLimit) {
       diagnostics.paginationHttpStatus = paginationHttpStatus;
       send(scan.scanId, 'heartbeat', [], step + 1, '', diagnostics);
       if (stale >= 3) { reason = 'Không còn Reel mới khi cuộn; có thể đã tới cuối phần nội dung tải được.'; break; }
+    }
+    if (needsFinalSnapshot) {
+      // A GraphQL end signal can arrive while the first visible tiles or a native
+      // response are still rendering. Give them one short final window to settle.
+      if (paginationReason === 'end' && !scan.stopped) await new Promise(resolve => setTimeout(resolve, 500));
+      const final = collect();
+      const target = scrollTarget();
+      diagnostics = {
+        links: document.querySelectorAll('a[href*="/reel/"], a[href*="/reels/"], a[href*="/videos/"]').length,
+        recognized: final.length,
+        withViews: final.filter(reel => reel.views !== null).length,
+        withLikes: final.filter(reel => reel.likes !== null).length,
+        withComments: final.filter(reel => reel.comments !== null).length,
+        withShares: final.filter(reel => reel.shares !== null).length,
+        withDates: final.filter(reel => reel.published_at !== null).length,
+        fromBrowser: state.metadata.size,
+        scrollTop: target.scrollTop,
+        scrollHeight: target.scrollHeight,
+        pagesFetched, scrolls, paginationReason, paginationHttpStatus
+      };
+      record(final, lastStep);
     }
     if (seen.size === 0) reason = `Không nhận diện được URL Reel trên tab (${diagnostics.links} liên kết ứng viên). Facebook có thể đang tải nội dung hoặc đã đổi cấu trúc trang.`;
     else if (![...seen.values()].some(reel => reel.views !== null)) reason += ' Đã thấy Reel nhưng không đọc được số lượt xem; Facebook có thể đã đổi cách hiển thị.';

@@ -19,6 +19,7 @@ import type { DateRange, Filters, Reel, SortKey } from './types';
 import { activeBrowserTab, readableActiveTab } from './browser/active-tab';
 import { batchAccounts, type BatchAccount, type ScanPlatform } from './browser/batch-accounts';
 import { parseScanLimit, type ScanLimit } from './browser/scan-limit';
+import { createScanBuffer, type ScanBuffer } from './browser/scan-buffer';
 
 declare const chrome: {
   tabs?: {
@@ -248,6 +249,7 @@ interface ScanSession {
   seen: Set<string>;
   lastUpdate: number;
   ingestError: string;
+  buffer: ScanBuffer<VisibleReel>;
   finish: (result: ScanOutcome) => void;
 }
 interface BatchRun {
@@ -265,7 +267,6 @@ let batchRun: BatchRun | null = null;
 let scanStarting = false;
 let scanFinalizing = false;
 let deletingAccount = false;
-let ingestQueue = Promise.resolve();
 let batchStatus = { vi: '', en: '' };
 let coverStatus = { vi: '', en: '' };
 let coverBusy = false;
@@ -510,7 +511,30 @@ async function runInjectedScan(tabId: number, pageUrl: string, platform: ScanPla
   if (signal?.aborted) throw new Error('Đã dừng quét hàng loạt.');
   let finish!: (result: ScanOutcome) => void;
   const result = new Promise<ScanOutcome>(resolve => { finish = resolve; });
-  const scan: ScanSession = { id: crypto.randomUUID(), tabId, pageUrl, platform, initialCount: initialReels.length, seen: new Set<string>(), lastUpdate: Date.now(), ingestError: '', finish };
+  let scan!: ScanSession;
+  const buffer = createScanBuffer<VisibleReel>(reel => reel.reel_id, async reels => {
+    const batch = scan.platform === 'tiktok' ? tiktokVisibleBatch(scan.pageUrl, reels) : browserVisibleBatch(scan.pageUrl, reels);
+    const result = await ingestSourceBatch(allReels, batch);
+    allReels = result.reels;
+    scan.ingestError = '';
+    refreshFilterOptions();
+    el<HTMLSelectElement>('page-filter').value = `url:${scan.pageUrl}`;
+    render();
+    updatePageContext();
+  }, error => {
+    scan.ingestError = error instanceof Error ? error.message : 'Không lưu được kết quả quét.';
+    setScanStatus(scan.ingestError, translateError(scan.ingestError, 'en'));
+  }, 2_000, (previous, incoming) => ({
+    ...previous, ...incoming,
+    account_name: incoming.account_name || previous.account_name,
+    caption: incoming.caption || previous.caption,
+    views: incoming.views ?? previous.views,
+    likes: incoming.likes ?? previous.likes,
+    comments: incoming.comments ?? previous.comments,
+    shares: incoming.shares ?? previous.shares,
+    published_at: incoming.published_at || previous.published_at
+  }));
+  scan = { id: crypto.randomUUID(), tabId, pageUrl, platform, initialCount: initialReels.length, seen: new Set<string>(), lastUpdate: Date.now(), ingestError: '', buffer, finish };
   activeScan = scan;
   scanStarting = false;
   el<HTMLInputElement>('page-url').value = pageUrl;
@@ -522,7 +546,7 @@ async function runInjectedScan(tabId: number, pageUrl: string, platform: ScanPla
   try { await chrome.tabs.sendMessage(tabId, { type: 'FFB_START', scanId: scan.id, maxSteps }); }
   catch (error) {
     if (activeScan === scan) activeScan = null;
-    await ingestQueue;
+    await scan.buffer.flush().catch(() => {});
     finish({ ok: false, count: scan.seen.size, reason: error instanceof Error ? error.message : 'Không thể bắt đầu quét.' });
   }
   return result;
@@ -573,7 +597,7 @@ async function stopScan() {
   catch {
     activeScan = null;
     scanFinalizing = true;
-    void ingestQueue.finally(() => {
+    void scan.buffer.flush().catch(() => {}).finally(() => {
       scanFinalizing = false;
       scanButtons(false);
       scan.finish({ ok: false, count: scan.seen.size, reason: 'Không thể dừng tab đang quét.' });
@@ -697,18 +721,7 @@ function handleScanUpdate(message: ScanUpdate, sender: { tab?: { id?: number } }
   scan.lastUpdate = Date.now();
   if ((message.phase === 'progress' || message.phase === 'done') && Array.isArray(message.reels) && message.reels.length) {
     for (const reel of message.reels) scan.seen.add(reel.reel_id);
-    ingestQueue = ingestQueue.then(async () => {
-      const batch = scan.platform === 'tiktok' ? tiktokVisibleBatch(scan.pageUrl, message.reels) : browserVisibleBatch(scan.pageUrl, message.reels);
-      const result = await ingestSourceBatch(allReels, batch);
-      allReels = result.reels;
-      refreshFilterOptions();
-      el<HTMLSelectElement>('page-filter').value = `url:${scan.pageUrl}`;
-      render();
-      updatePageContext();
-    }).catch(error => {
-      scan.ingestError = error instanceof Error ? error.message : 'Không lưu được kết quả quét.';
-      setScanStatus(scan.ingestError, translateError(scan.ingestError, 'en'));
-    });
+    scan.buffer.add(message.reels);
   }
   if (message.phase === 'progress' || message.phase === 'heartbeat') {
     const d = message.diagnostics;
@@ -721,7 +734,8 @@ function handleScanUpdate(message: ScanUpdate, sender: { tab?: { id?: number } }
     activeScan = null;
     scanFinalizing = true;
     scanButtons(false);
-    void ingestQueue.then(() => {
+    setScanStatus(`Đang lưu ${scan.seen.size} video đã quét…`, `Saving ${scan.seen.size} scanned videos…`);
+    void scan.buffer.flush().catch(() => {}).then(() => {
       const d = message.diagnostics;
       const initialVi = scan.platform === 'facebook' && !batchRun ? ` Trước tải lại: ${scan.initialCount} Reel.` : '';
       const initialEn = scan.platform === 'facebook' && !batchRun ? ` Before reload: ${scan.initialCount} Reels.` : '';
@@ -1259,7 +1273,7 @@ setInterval(() => {
     activeScan = null;
     scanFinalizing = true;
     scanButtons(false);
-    void ingestQueue.finally(() => {
+    void scan.buffer.flush().catch(() => {}).finally(() => {
       scanFinalizing = false;
       scanButtons(false);
       scan.finish({ ok: false, count: scan.seen.size, reason: 'Mất kết nối với tab đang quét.' });
