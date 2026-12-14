@@ -45,12 +45,11 @@ if (!page.__ffbLensObserverInstalled) {
     window.postMessage({ source: 'FFB_LENS_OBSERVER', type: 'REELS', reels }, location.origin);
   }
 
-  function observe(body: string): number {
-    if (!isReelsTab(location.href) || body.length > 8_000_000 || !body.includes('aggregated_fb_shorts')) return 0;
+  function record(reels: VisibleReel[]): number {
     const context = facebookReelsContext(location.href)?.contextUrl || '';
     if (currentContext !== context) { stored.clear(); clearTemplate(); currentContext = context; }
     const changed: VisibleReel[] = [];
-    for (const reel of parsePageReelsResponse(body)) {
+    for (const reel of reels) {
       const old = stored.get(reel.reel_id);
       const combined = old ? {
         ...old,
@@ -164,11 +163,29 @@ if (!page.__ffbLensObserverInstalled) {
     finally { clearTimeout(timeout); if (activeRequest === controller) activeRequest = null; }
   }
 
+  function observe(body: string): number {
+    if (!isReelsTab(location.href) || body.length > 8_000_000 || !body.includes('aggregated_fb_shorts')) return 0;
+    return record(parsePageReelsResponse(body));
+  }
+
+  function readInitialHtml() {
+    if (!isReelsTab(location.href)) return;
+    let totalBytes = 0;
+    for (const script of Array.from(document.querySelectorAll<HTMLScriptElement>('script[type="application/json"]'))) {
+      const body = script.textContent || '';
+      if (!body.includes('aggregated_fb_shorts')) continue;
+      totalBytes += body.length;
+      if (totalBytes > 64_000_000) break;
+      if (body.length <= 32_000_000) record(parsePageReelsResponse(body));
+    }
+  }
+
   window.addEventListener('message', event => {
     if (event.source !== window || event.origin !== location.origin || event.data?.source !== 'FFB_LENS_CONTENT') return;
     if (event.data.type === 'SNAPSHOT_REQUEST') {
       const context = facebookReelsContext(location.href)?.contextUrl || '';
       if (currentContext !== context) { stored.clear(); clearTemplate(); currentContext = context; }
+      readInitialHtml();
       deliver([...stored.values()]);
     } else if (event.data.type === 'PAGINATION_NEXT' && typeof event.data.scanId === 'string' && typeof event.data.requestId === 'string') {
       void requestNextPage(event.data.scanId, event.data.requestId);

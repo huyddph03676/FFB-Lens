@@ -48,4 +48,20 @@ describe('Page Reels browser response parser', () => {
     ] } } });
     expect(parsePageReelsResponse(body).map(reel => reel.shares)).toEqual([118, 1200, 0, 1300]);
   });
+  it('reads the first batch from JSON embedded in the initial HTML', () => {
+    const firstBatch = { data: { page: { aggregated_fb_shorts: { edges: Array.from({ length: 10 }, (_, index) => ({
+      profile_reel_node: { node: { id: String(1000 + index), play_count_reduced: '1.2K' } }
+    })) } } } };
+    const script = JSON.stringify({ require: [['RelayPrefetchedStreamCache', null, [JSON.stringify(firstBatch)]]] });
+    expect(parsePageReelsResponse(script).map(reel => reel.reel_id)).toEqual(
+      Array.from({ length: 10 }, (_, index) => String(1000 + index))
+    );
+  });
+  it('reads every Reel connection in an initial JSON payload', () => {
+    const script = JSON.stringify({ require: [
+      { data: { page: { aggregated_fb_shorts: { edges: [{ node: { id: '1001' } }] } } } },
+      { data: { page: { aggregated_fb_shorts: { edges: [{ node: { id: '1002' } }] } } } }
+    ] });
+    expect(parsePageReelsResponse(script).map(reel => reel.reel_id)).toEqual(['1001', '1002']);
+  });
 });

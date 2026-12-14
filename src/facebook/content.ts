@@ -2,7 +2,7 @@ import { extractVisibleMetrics, isReelsTab, parsePublishedValue, reelIdFromUrl, 
 import { accountNameFromDocument, mostCommonAccountName } from './name';
 import { MAX_SCAN_DURATION_MS, MAX_SCANNED_VIDEOS, parseScanLimit, scanStepLimit, type ScanLimit } from '../browser/scan-limit';
 
-type ScanMessage = { type: 'FFB_START'; scanId: string; maxSteps: ScanLimit } | { type: 'FFB_STOP'; scanId: string };
+type ScanMessage = { type: 'FFB_START'; scanId: string; maxSteps: ScanLimit } | { type: 'FFB_STOP'; scanId: string } | { type: 'FFB_SNAPSHOT' };
 type ScanState = { scanId: string; stopped: boolean };
 type ScanWindow = Window & { __ffbLensScan?: { active: ScanState | null; installed: boolean; metadata: Map<string, VisibleReel> } };
 type Diagnostics = { links: number; recognized: number; withViews: number; withLikes: number; withComments: number; withShares: number; withDates: number; fromBrowser: number; scrollTop: number; scrollHeight: number; pagesFetched: number; scrolls: number; paginationReason: string; paginationHttpStatus: number };
@@ -54,9 +54,9 @@ function publishedAt(card: HTMLElement): string | null {
   return null;
 }
 
-function collect(): VisibleReel[] {
+function collect(includeMetadata = true): VisibleReel[] {
   const byId = new Map<string, VisibleReel>();
-  const accountName = mostCommonAccountName([...state.metadata.values()].map(reel => reel.account_name)) || accountNameFromDocument(document);
+  const accountName = (includeMetadata && mostCommonAccountName([...state.metadata.values()].map(reel => reel.account_name))) || accountNameFromDocument(document);
   const links = document.querySelectorAll<HTMLAnchorElement>('a[href*="/reel/"], a[href*="/reels/"], a[href*="/videos/"]');
   for (const link of Array.from(links).slice(0, 3000)) {
     const style = getComputedStyle(link);
@@ -79,7 +79,7 @@ function collect(): VisibleReel[] {
     if (!old || [candidate.views, candidate.likes, candidate.comments, candidate.shares, candidate.published_at, candidate.caption].filter(v => v !== null && v !== '').length >
       [old.views, old.likes, old.comments, old.shares, old.published_at, old.caption].filter(v => v !== null && v !== '').length) byId.set(id, candidate);
   }
-  for (const [id, metadata] of state.metadata) {
+  for (const [id, metadata] of includeMetadata ? state.metadata : []) {
     const grid = byId.get(id);
     byId.set(id, grid ? {
       ...grid,
@@ -106,11 +106,30 @@ function scrollTarget(): HTMLElement {
   return (document.scrollingElement || document.documentElement) as HTMLElement;
 }
 
-async function waitForReels(scan: ScanState): Promise<void> {
-  const deadline = Date.now() + 15_000;
+function rewindToFirstReels(): boolean {
+  const root = (document.scrollingElement || document.documentElement) as HTMLElement;
+  const target = scrollTarget();
+  let moved = false;
+  for (const element of new Set([root, target])) {
+    if (element.scrollTop > 0) { element.scrollTop = 0; moved = true; }
+  }
+  return moved;
+}
+
+async function waitForFirstReels(scan: ScanState): Promise<void> {
+  const started = Date.now();
+  const deadline = started + 15_000;
+  let lastGrid = '';
+  let gridChangedAt = started;
   while (!scan.stopped && Date.now() < deadline) {
-    if (state.metadata.size || Array.from(document.querySelectorAll<HTMLAnchorElement>('a[href*="/reel/"], a[href*="/reels/"], a[href*="/videos/"]')).some(link => reelIdFromUrl(link.href))) return;
-    await new Promise(resolve => setTimeout(resolve, 300));
+    const moved = rewindToFirstReels();
+    const now = Date.now();
+    const grid = Array.from(document.querySelectorAll<HTMLAnchorElement>('a[href*="/reel/"], a[href*="/reels/"], a[href*="/videos/"]'))
+      .map(link => reelIdFromUrl(link.href)).filter(Boolean).join(',');
+    if (moved || grid !== lastGrid) { lastGrid = grid; gridChangedAt = now; }
+    if (grid && now - started >= 1_000 && now - gridChangedAt >= 500) return;
+    if (state.metadata.size && now - started >= 2_500) return;
+    await new Promise(resolve => setTimeout(resolve, 100));
   }
 }
 
@@ -168,9 +187,10 @@ async function run(scan: ScanState, maxSteps: ScanLimit) {
   try {
     if (!isReelsTab(location.href)) throw new Error('Chỉ quét khi tab đang ở mục Reels của một Page.');
     state.metadata.clear();
+    rewindToFirstReels();
     window.postMessage({ source: 'FFB_LENS_CONTENT', type: 'SNAPSHOT_REQUEST' }, location.origin);
     await new Promise(resolve => setTimeout(resolve, 150));
-    await waitForReels(scan);
+    await waitForFirstReels(scan);
     for (let step = 0; step <= stepLimit; step++) {
       lastStep = step;
       if (scan.stopped) { reason = 'Đã dừng theo yêu cầu.'; break; }
@@ -267,7 +287,9 @@ if (!state.installed) {
     }
   });
   chrome.runtime.onMessage.addListener((message, _sender, respond) => {
-    if (message?.type === 'FFB_START') {
+    if (message?.type === 'FFB_SNAPSHOT') {
+      respond({ reels: isReelsTab(location.href) ? collect(false) : [] });
+    } else if (message?.type === 'FFB_START') {
       if (state.active) state.active.stopped = true;
       const scan = { scanId: message.scanId, stopped: false };
       state.active = scan;

@@ -244,6 +244,7 @@ interface ScanSession {
   tabId: number;
   pageUrl: string;
   platform: ScanPlatform;
+  initialCount: number;
   seen: Set<string>;
   lastUpdate: number;
   ingestError: string;
@@ -502,26 +503,27 @@ async function ensureObserver(platform: ScanPlatform) {
   }]);
 }
 
-async function runInjectedScan(tabId: number, pageUrl: string, platform: ScanPlatform, maxSteps: ScanLimit, signal?: AbortSignal): Promise<ScanOutcome> {
+async function runInjectedScan(tabId: number, pageUrl: string, platform: ScanPlatform, maxSteps: ScanLimit, signal?: AbortSignal, initialReels: VisibleReel[] = []): Promise<ScanOutcome> {
   if (!chrome?.tabs || !chrome.scripting) throw new Error('Không thể truy cập tab cần quét.');
   if (signal?.aborted) throw new Error('Đã dừng quét hàng loạt.');
   await chrome.scripting.executeScript({ target: { tabId }, files: [platform === 'tiktok' ? 'tiktok-content.js' : 'content.js'] });
   if (signal?.aborted) throw new Error('Đã dừng quét hàng loạt.');
   let finish!: (result: ScanOutcome) => void;
   const result = new Promise<ScanOutcome>(resolve => { finish = resolve; });
-  const scan: ScanSession = { id: crypto.randomUUID(), tabId, pageUrl, platform, seen: new Set<string>(), lastUpdate: Date.now(), ingestError: '', finish };
+  const scan: ScanSession = { id: crypto.randomUUID(), tabId, pageUrl, platform, initialCount: initialReels.length, seen: new Set<string>(), lastUpdate: Date.now(), ingestError: '', finish };
   activeScan = scan;
   scanStarting = false;
   el<HTMLInputElement>('page-url').value = pageUrl;
   updatePageContext();
-  setScanStatus(platform === 'tiktok' ? 'Đang đọc và cuộn tab TikTok…' : 'Đang đọc Reel và tải thêm trang trên Facebook…',
-    platform === 'tiktok' ? 'Reading and scrolling the TikTok tab…' : 'Reading Reels and loading more Facebook pages…');
+  if (initialReels.length) handleScanUpdate({ type: 'FFB_SCAN_UPDATE', scanId: scan.id, phase: 'progress', reels: initialReels, step: 0, reason: '' }, { tab: { id: tabId } });
+  setScanStatus(platform === 'tiktok' ? 'Đang đọc và cuộn tab TikTok…' : `Đang đọc Reel và tải thêm trang trên Facebook…${initialReels.length ? ` Đã giữ ${initialReels.length} Reel trước khi tải lại.` : ''}`,
+    platform === 'tiktok' ? 'Reading and scrolling the TikTok tab…' : `Reading Reels and loading more Facebook pages…${initialReels.length ? ` Saved ${initialReels.length} Reels before reload.` : ''}`);
   scanButtons(true);
   try { await chrome.tabs.sendMessage(tabId, { type: 'FFB_START', scanId: scan.id, maxSteps }); }
   catch (error) {
     if (activeScan === scan) activeScan = null;
     await ingestQueue;
-    finish({ ok: false, count: 0, reason: error instanceof Error ? error.message : 'Không thể bắt đầu quét.' });
+    finish({ ok: false, count: scan.seen.size, reason: error instanceof Error ? error.message : 'Không thể bắt đầu quét.' });
   }
   return result;
 }
@@ -542,9 +544,17 @@ async function startScan() {
     const granted = grantedAll || await chrome.permissions.request({ origins: [origin] });
     if (!granted) throw new Error('Chrome chưa được cấp quyền đọc tab. Bấm Quét và cho phép để tiếp tục.');
     await ensureObserver(platform);
+    let initialReels: VisibleReel[] = [];
+    if (platform === 'facebook') {
+      try {
+        await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ['content.js'] });
+        const snapshot = await chrome.tabs.sendMessage(tab.id, { type: 'FFB_SNAPSHOT' }) as { reels?: VisibleReel[] };
+        if (Array.isArray(snapshot?.reels)) initialReels = snapshot.reels.filter(reel => reel && reelIdFromUrl(reel.reel_url) === reel.reel_id);
+      } catch { /* Continue with the capture from the reloaded tab. */ }
+    }
     setScanStatus(`Đang tải lại tab ${platform === 'tiktok' ? 'TikTok' : 'Reels'} để ghi nhận số liệu…`, `Reloading the ${platform === 'tiktok' ? 'TikTok profile' : 'Reels'} tab to capture metrics…`);
     await reloadAndWait(tab.id);
-    const result = await runInjectedScan(tab.id, pageUrl, platform, parseScanLimit(el<HTMLSelectElement>('scan-steps').value));
+    const result = await runInjectedScan(tab.id, pageUrl, platform, parseScanLimit(el<HTMLSelectElement>('scan-steps').value), undefined, initialReels);
     if (!result.ok && result.reason) setScanStatus(result.reason, translateError(result.reason, 'en'));
   } catch (error) {
     activeScan = null;
@@ -713,10 +723,12 @@ function handleScanUpdate(message: ScanUpdate, sender: { tab?: { id?: number } }
     scanButtons(false);
     void ingestQueue.then(() => {
       const d = message.diagnostics;
+      const initialVi = scan.platform === 'facebook' && !batchRun ? ` Trước tải lại: ${scan.initialCount} Reel.` : '';
+      const initialEn = scan.platform === 'facebook' && !batchRun ? ` Before reload: ${scan.initialCount} Reels.` : '';
       const paginationVi = scan.platform === 'facebook' ? ` ${d?.pagesFetched ?? 0} trang tự tải, ${d?.scrolls ?? 0} lần cuộn; tự tải: ${paginationLabel(d?.paginationReason, d?.paginationHttpStatus, 'vi')}.` : '';
       const paginationEn = scan.platform === 'facebook' ? ` ${d?.pagesFetched ?? 0} pages requested, ${d?.scrolls ?? 0} scrolls; page loading: ${paginationLabel(d?.paginationReason, d?.paginationHttpStatus, 'en')}.` : '';
-      const detailVi = d ? ` Bước cuối: ${d.links} liên kết ứng viên, ${d.fromBrowser} video từ ${scan.platform === 'tiktok' ? 'TikTok' : 'Facebook'}; views ${d.withViews}, likes ${d.withLikes}, comments ${d.withComments}, shares ${d.withShares ?? 0}, ngày ${d.withDates}.${paginationVi}` : '';
-      const detailEn = d ? ` Final step: ${d.links} candidate links, ${d.fromBrowser} videos from ${scan.platform === 'tiktok' ? 'TikTok' : 'Facebook'}; views ${d.withViews}, likes ${d.withLikes}, comments ${d.withComments}, shares ${d.withShares ?? 0}, dates ${d.withDates}.${paginationEn}` : '';
+      const detailVi = d ? `${initialVi} Bước cuối: ${d.links} liên kết ứng viên, ${d.fromBrowser} video từ ${scan.platform === 'tiktok' ? 'TikTok' : 'Facebook'}; views ${d.withViews}, likes ${d.withLikes}, comments ${d.withComments}, shares ${d.withShares ?? 0}, ngày ${d.withDates}.${paginationVi}` : initialVi;
+      const detailEn = d ? `${initialEn} Final step: ${d.links} candidate links, ${d.fromBrowser} videos from ${scan.platform === 'tiktok' ? 'TikTok' : 'Facebook'}; views ${d.withViews}, likes ${d.withLikes}, comments ${d.withComments}, shares ${d.withShares ?? 0}, dates ${d.withDates}.${paginationEn}` : initialEn;
       if (scan.ingestError) setScanStatus(scan.ingestError, translateError(scan.ingestError, 'en'));
       else setScanStatus(`${message.phase === 'error' ? 'Quét lỗi' : 'Đã quét'}: ${scan.seen.size} video nhận diện.${detailVi} ${message.reason} Kết quả chỉ phản ánh phần đã quét.`, `${message.phase === 'error' ? 'Scan failed' : 'Scan complete'}: ${scan.seen.size} videos found.${detailEn} ${translateError(message.reason, 'en')} Results cover only content reached during the scan.`);
     }).catch(error => {
