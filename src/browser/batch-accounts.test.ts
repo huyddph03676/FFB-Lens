@@ -44,5 +44,7 @@ describe('batch scan account selection', () => {
     expect(batchAccounts(reels, 'facebook', group).map(account => account.label)).toEqual(['Facebook B']);
     expect(batchAccounts(reels, 'tiktok', group).map(account => account.label)).toEqual(['TikTok A']);
     expect(batchAccounts(reels, 'facebook', new Set())).toEqual([]);
+    const order = ['url:https://facebook.com/page-b', 'url:https://facebook.com/page-a'];
+    expect(batchAccounts(reels, 'facebook', new Set(order), order).map(account => account.label)).toEqual(['Facebook B', 'Facebook A']);
   });
 });

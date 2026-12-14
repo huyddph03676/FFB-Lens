@@ -2,7 +2,7 @@ import './style.css';
 import { toCsv } from './data/csv';
 import { accountDisplayLabel, dedupe, distinctAccountLabels, filterAndRank, filterReels, outlierBaselines, pageKey, reelOutlierScore, removeAccountReels, summarize } from './data/engine';
 import { markVideoIdsUsed, readDeletionBackup, readGroups, readReels, readUsedVideoIds, restoreDeletionBackup, toggleVideoUsed, updateReels, writeGroups } from './data/db';
-import { namedGroup, renameGroup, setGroupMember, type AccountGroup } from './data/groups';
+import { moveGroupMember, namedGroup, orderedGroupAccounts, placeGroupMember, renameGroup, setGroupMember, type AccountGroup } from './data/groups';
 import { browserVisibleBatch, csvFileSource, ingestSourceBatch, tiktokVisibleBatch } from './data/sources';
 import { toXlsx } from './data/xlsx';
 import { selectExportReels, type ExportScope } from './data/export-scope';
@@ -95,7 +95,7 @@ app.innerHTML = `
       </details>
       <details class="account-groups disclosure" data-panel="groups">
         <summary>Nhóm tài khoản</summary>
-        <p class="group-help">Tạo nhóm để gom các tài khoản đã lưu. Một tài khoản có thể thuộc nhiều nhóm.</p>
+        <p class="group-help">Tạo nhóm để gom các tài khoản đã lưu. Một tài khoản có thể thuộc nhiều nhóm. Kéo biểu tượng ⋮⋮ hoặc dùng ↑ ↓ để đổi thứ tự.</p>
         <form id="group-create-form" class="group-create"><label class="control"><span>TÊN NHÓM MỚI</span><input id="group-name" maxlength="60" placeholder="Ví dụ: Đối thủ" required /></label><button id="group-create" class="button ghost" type="submit">Tạo nhóm</button></form>
         <div id="group-manage" hidden>
           <label class="control"><span>CHỌN NHÓM</span><select id="group-manage-select"><option value="">Chọn nhóm</option></select></label>
@@ -236,6 +236,8 @@ const usageBusy = new Set<string>();
 let deletionBackupCount = 0;
 let accountGroups: AccountGroup[] = [];
 let groupBusy = false;
+let draggedGroupMember: { groupId: string; key: string } | null = null;
+let renderedGroupId = '';
 let groupStatus = { vi: '', en: '' };
 let visibleReels: Reel[] = [];
 let visibleScores: (number | null)[] = [];
@@ -303,7 +305,8 @@ function setBatchStatus(vi: string, en: string) {
 
 function batchAccountList(): BatchAccount[] {
   const selected = accountGroups.find(group => group.id === el<HTMLSelectElement>('batch-group').value);
-  return batchAccounts(allReels, el<HTMLSelectElement>('batch-platform').value as ScanPlatform, selected ? new Set(selected.accountKeys) : undefined);
+  return batchAccounts(allReels, el<HTMLSelectElement>('batch-platform').value as ScanPlatform,
+    selected ? new Set(selected.accountKeys) : undefined, selected?.accountKeys);
 }
 
 function updateBatchCoverage() {
@@ -814,7 +817,7 @@ function videoAccountOptions(): [string, string][] {
 
 function accountsInSelectedGroup(options: [string, string][], selectId: string): [string, string][] {
   const group = accountGroups.find(item => item.id === el<HTMLSelectElement>(selectId).value);
-  return group ? options.filter(([key]) => group.accountKeys.includes(key)) : options;
+  return group ? orderedGroupAccounts(options, group) : options;
 }
 
 function sourceLabel(source: string): string {
@@ -831,6 +834,17 @@ function setGroupStatus(vi: string, en = translateError(vi, 'en')) {
   el('group-status').textContent = t(vi, en);
 }
 
+function clearGroupDropTargets() {
+  for (const row of Array.from(el<HTMLUListElement>('group-members').querySelectorAll('li'))) {
+    delete row.dataset.dropPosition;
+  }
+}
+
+function clearGroupDragVisuals() {
+  clearGroupDropTargets();
+  for (const row of Array.from(el<HTMLUListElement>('group-members').querySelectorAll('li'))) row.classList.remove('group-dragging');
+}
+
 function renderGroupManager() {
   const group = accountGroups.find(item => item.id === el<HTMLSelectElement>('group-manage-select').value);
   el('group-manage').hidden = accountGroups.length === 0;
@@ -839,24 +853,79 @@ function renderGroupManager() {
     .sort((a, b) => a[1].localeCompare(b[1], language));
   populateFilter('group-account-select', accountOptions, t('Chọn tài khoản', 'Choose account'));
   const members = el<HTMLUListElement>('group-members');
+  const previousScroll = renderedGroupId === group?.id ? members.scrollTop : 0;
   members.replaceChildren();
+  renderedGroupId = group?.id || '';
+  const disabled = groupBusy || !!batchRun || deletingAccount;
+  members.ondragover = event => {
+    if (disabled || draggedGroupMember?.groupId !== group?.id) return;
+    const rect = members.getBoundingClientRect();
+    if (event.clientY < rect.top + 24) members.scrollTop -= 14;
+    else if (event.clientY > rect.bottom - 24) members.scrollTop += 14;
+  };
   if (group) {
-    for (const key of group.accountKeys) {
+    for (const [index, key] of group.accountKeys.entries()) {
       const row = document.createElement('li');
-      addText(row, 'span', '', labels.get(key) || key.replace(/^(?:url:|name:)/u, ''));
+      const label = labels.get(key) || key.replace(/^(?:url:|name:)/u, '');
+      const handle = addText(row, 'span', 'group-drag-handle', '⋮⋮');
+      handle.draggable = !disabled;
+      handle.title = t('Kéo để đổi thứ tự', 'Drag to reorder');
+      handle.setAttribute('aria-hidden', 'true');
+      handle.addEventListener('dragstart', event => {
+        if (disabled || !event.dataTransfer) { event.preventDefault(); return; }
+        draggedGroupMember = { groupId: group.id, key };
+        event.dataTransfer.effectAllowed = 'move';
+        event.dataTransfer.setData('text/plain', 'ffb-lens-account');
+        row.classList.add('group-dragging');
+      });
+      handle.addEventListener('dragend', () => { draggedGroupMember = null; clearGroupDragVisuals(); });
+      row.addEventListener('dragover', event => {
+        if (disabled || draggedGroupMember?.groupId !== group.id || draggedGroupMember.key === key) return;
+        event.preventDefault();
+        if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
+        clearGroupDropTargets();
+        const rect = row.getBoundingClientRect();
+        row.dataset.dropPosition = event.clientY < rect.top + rect.height / 2 ? 'before' : 'after';
+      });
+      row.addEventListener('drop', event => {
+        const dragged = draggedGroupMember;
+        if (disabled || !dragged || dragged.groupId !== group.id || dragged.key === key) return;
+        event.preventDefault();
+        const position = row.dataset.dropPosition === 'after' ? 'after' : 'before';
+        draggedGroupMember = null;
+        clearGroupDragVisuals();
+        const next = placeGroupMember(accountGroups, group.id, dragged.key, key, position);
+        if (next !== accountGroups) void updateGroups(next, group.id, 'Đã đổi thứ tự tài khoản trong nhóm.', 'Account order updated.');
+      });
+      addText(row, 'span', 'group-member-name', label);
+      const actions = document.createElement('div');
+      actions.className = 'group-member-actions';
+      for (const [direction, symbol] of [[-1, '↑'], [1, '↓']] as const) {
+        const move = document.createElement('button');
+        move.type = 'button';
+        move.className = 'group-move';
+        move.textContent = symbol;
+        move.setAttribute('aria-label', t(`${direction === -1 ? 'Đưa lên' : 'Đưa xuống'}: ${label}`, `Move ${direction === -1 ? 'up' : 'down'}: ${label}`));
+        move.title = t(direction === -1 ? 'Đưa lên' : 'Đưa xuống', direction === -1 ? 'Move up' : 'Move down');
+        move.disabled = disabled || (direction === -1 ? index === 0 : index === group.accountKeys.length - 1);
+        move.addEventListener('click', () => void updateGroups(moveGroupMember(accountGroups, group.id, key, direction), group.id,
+          'Đã đổi thứ tự tài khoản trong nhóm.', 'Account order updated.'));
+        actions.append(move);
+      }
       const remove = document.createElement('button');
       remove.type = 'button';
       remove.className = 'text-button';
       remove.textContent = t('Bỏ', 'Remove');
       remove.title = t('Bỏ tài khoản khỏi nhóm', 'Remove account from group');
-      remove.disabled = groupBusy || !!batchRun || deletingAccount;
+      remove.disabled = disabled;
       remove.addEventListener('click', () => void updateGroups(setGroupMember(accountGroups, group.id, key, false), group.id, 'Đã bỏ tài khoản khỏi nhóm.', 'Account removed from group.'));
-      row.append(remove);
+      actions.append(remove);
+      row.append(actions);
       members.append(row);
     }
   }
   if (group && !group.accountKeys.length) addText(members, 'li', 'group-empty', t('Nhóm chưa có tài khoản.', 'No accounts in this group yet.'));
-  const disabled = groupBusy || !!batchRun || deletingAccount;
+  members.scrollTop = previousScroll;
   el<HTMLButtonElement>('group-create').disabled = disabled;
   el<HTMLButtonElement>('group-rename').disabled = disabled || !group;
   el<HTMLButtonElement>('group-delete').disabled = disabled || !group;
@@ -873,10 +942,10 @@ async function updateGroups(next: AccountGroup[], selectedId: string, vi: string
     await writeGroups(next);
     accountGroups = next;
     refreshFilterOptions();
-      el<HTMLSelectElement>('group-manage-select').value = selectedId;
+    el<HTMLSelectElement>('group-manage-select').value = selectedId;
     renderGroupManager();
     render();
-      setGroupStatus(vi, en);
+    setGroupStatus(vi, en);
     return true;
   } catch {
     setGroupStatus('Không lưu được nhóm tài khoản.');

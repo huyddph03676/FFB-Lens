@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { namedGroup, renameGroup, removeAccountFromGroups, setGroupMember } from './groups';
+import { moveGroupMember, namedGroup, orderedGroupAccounts, placeGroupMember, renameGroup, removeAccountFromGroups, setGroupMember } from './groups';
 
 describe('named account groups', () => {
   it('normalizes names and rejects duplicate names regardless of case', () => {
@@ -23,5 +23,27 @@ describe('named account groups', () => {
     const withMember = setGroupMember(namedGroup([], 'Old', 'one'), 'one', key, true);
     expect(renameGroup(withMember, 'one', 'New')[0]).toMatchObject({ name: 'New', accountKeys: [key] });
     expect(removeAccountFromGroups(withMember, key)[0].accountKeys).toEqual([]);
+  });
+
+  it('moves one account inside its group without changing another group', () => {
+    const groups = [
+      { id: 'one', name: 'One', accountKeys: ['a', 'b', 'c'] },
+      { id: 'two', name: 'Two', accountKeys: ['c', 'a'] }
+    ];
+    const moved = moveGroupMember(groups, 'one', 'c', -1);
+    expect(moved.map(group => group.accountKeys)).toEqual([['a', 'c', 'b'], ['c', 'a']]);
+    expect(moveGroupMember(moved, 'one', 'a', -1)).toBe(moved);
+    expect(() => moveGroupMember(groups, 'one', 'missing', 1)).toThrow('Không tìm thấy tài khoản trong nhóm.');
+    expect(orderedGroupAccounts([['a', 'Alpha'], ['b', 'Beta'], ['c', 'Gamma']], moved[0])).toEqual([
+      ['a', 'Alpha'], ['c', 'Gamma'], ['b', 'Beta']
+    ]);
+  });
+
+  it('places a dragged account before or after another account', () => {
+    const groups = [{ id: 'one', name: 'One', accountKeys: ['a', 'b', 'c', 'd'] }];
+    expect(placeGroupMember(groups, 'one', 'a', 'c', 'after')[0].accountKeys).toEqual(['b', 'c', 'a', 'd']);
+    expect(placeGroupMember(groups, 'one', 'd', 'b', 'before')[0].accountKeys).toEqual(['a', 'd', 'b', 'c']);
+    expect(placeGroupMember(groups, 'one', 'a', 'b', 'before')).toBe(groups);
+    expect(() => placeGroupMember(groups, 'one', 'a', 'missing', 'after')).toThrow();
   });
 });

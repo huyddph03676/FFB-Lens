@@ -15,7 +15,7 @@ export const englishUi: Record<string, string> = {
   'LINK ẢNH BÌA': 'COVER IMAGE LINK', 'Sao chép link': 'Copy link', 'Mở ảnh ↗': 'Open image ↗',
   'Quét lại danh sách tài khoản': 'Rescan saved accounts',
   'Nhóm tài khoản': 'Account groups',
-  'Tạo nhóm để gom các tài khoản đã lưu. Một tài khoản có thể thuộc nhiều nhóm.': 'Organize saved accounts into named groups. An account can belong to multiple groups.',
+  'Tạo nhóm để gom các tài khoản đã lưu. Một tài khoản có thể thuộc nhiều nhóm. Kéo biểu tượng ⋮⋮ hoặc dùng ↑ ↓ để đổi thứ tự.': 'Organize saved accounts into named groups. An account can belong to multiple groups. Drag ⋮⋮ or use ↑ ↓ to change their order.',
   'TÊN NHÓM MỚI': 'NEW GROUP NAME', 'Ví dụ: Đối thủ': 'Example: Competitors', 'Tạo nhóm': 'Create group',
   'CHỌN NHÓM': 'CHOOSE GROUP', 'Chọn nhóm': 'Choose group', 'Đổi tên': 'Rename', 'Xóa nhóm': 'Delete group',
   'THÊM TÀI KHOẢN': 'ADD ACCOUNT', 'Chọn tài khoản': 'Choose account', 'Thêm': 'Add',

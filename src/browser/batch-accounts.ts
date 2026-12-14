@@ -12,7 +12,7 @@ export interface BatchAccount {
   label: string;
 }
 
-export function batchAccounts(reels: Reel[], platform: ScanPlatform, accountKeys?: Set<string>): BatchAccount[] {
+export function batchAccounts(reels: Reel[], platform: ScanPlatform, accountKeys?: Set<string>, accountOrder?: string[]): BatchAccount[] {
   const accounts = new Map<string, BatchAccount>();
   for (const reel of reels) {
     const key = pageKey(reel);
@@ -27,5 +27,13 @@ export function batchAccounts(reels: Reel[], platform: ScanPlatform, accountKeys
     if (!existing) accounts.set(key, { key, pageUrl, scanUrl, label });
     else if (label !== context.label && existing.label === context.label) existing.label = label;
   }
-  return [...accounts.values()].sort((a, b) => a.label.localeCompare(b.label));
+  const positions = new Map(accountOrder?.map((key, index) => [key, index]));
+  return [...accounts.values()].sort((a, b) => {
+    const first = positions.get(a.key);
+    const second = positions.get(b.key);
+    if (first !== undefined && second !== undefined) return first - second;
+    if (first !== undefined) return -1;
+    if (second !== undefined) return 1;
+    return a.label.localeCompare(b.label);
+  });
 }
