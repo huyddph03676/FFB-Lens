@@ -109,19 +109,48 @@ function merge(a: VisibleReel, b: VisibleReel): VisibleReel {
   };
 }
 
+function reelConnections(value: unknown): unknown[] {
+  const connections: unknown[] = [];
+  const visited = new Set<object>();
+  let decodedStrings = 0;
+  function visit(item: unknown, depth: number) {
+    if (depth > 24) return;
+    if (typeof item === 'string') {
+      if (decodedStrings >= 40 || !item.includes('aggregated_fb_shorts') || !/^[\s]*[\[{]/.test(item)) return;
+      decodedStrings++;
+      try { visit(JSON.parse(item), depth + 1); } catch { /* Ignore non-JSON text. */ }
+      return;
+    }
+    if (!item || typeof item !== 'object' || visited.has(item)) return;
+    visited.add(item);
+    const record = object(item);
+    if (record) {
+      const connection = object(record.aggregated_fb_shorts);
+      if (connection && Array.isArray(connection.edges)) connections.push(...connection.edges);
+      for (const child of Object.values(record)) visit(child, depth + 1);
+    } else if (Array.isArray(item)) {
+      for (const child of item) visit(child, depth + 1);
+    }
+  }
+  visit(value, 0);
+  return connections;
+}
+
 export function parsePageReelsResponse(body: string): VisibleReel[] {
-  const lines = body.replace(/^for\s*\(;;\);\s*/, '').split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+  const cleaned = body.replace(/^for\s*\(;;\);\s*/, '').trim();
+  let payloads: unknown[] = [];
+  try { payloads = [JSON.parse(cleaned)]; }
+  catch {
+    for (const line of cleaned.split(/\r?\n/)) {
+      try { payloads.push(JSON.parse(line)); } catch { /* Ignore malformed streaming chunks. */ }
+    }
+  }
   const edges: unknown[] = [];
   const patches: { index: number; data: unknown }[] = [];
-  for (const line of lines) {
-    let payload: unknown;
-    try { payload = JSON.parse(line); } catch { continue; }
+  for (const payload of payloads) {
     const record = object(payload);
-    if (!record) continue;
-    const aggregate = findKey(record, 'aggregated_fb_shorts');
-    const edgeList = object(aggregate)?.edges;
-    if (Array.isArray(edgeList)) edges.push(...edgeList);
-    if (Array.isArray(record.path)) {
+    edges.push(...reelConnections(payload));
+    if (record && Array.isArray(record.path)) {
       const edgeIndex = record.path.indexOf('edges');
       const index = edgeIndex >= 0 ? record.path[edgeIndex + 1] : null;
       if (typeof index === 'number' && index >= 0 && index < 5000) patches.push({ index, data: record.data });
