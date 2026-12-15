@@ -136,8 +136,8 @@ function compareReels(a: Reel, b: Reel, keys: SortKey[]): number {
   return 0;
 }
 
-export function filterAndRank(reels: Reel[], filters: Filters): Reel[] {
-  const selected = filterReels(reels, filters)
+export function rankFilteredReels(filtered: Reel[], filters: Filters): Reel[] {
+  const selected = [...filtered]
     .sort((a, b) => compareReels(a, b, [filters.sort]))
     .slice(0, filters.top);
   const withinTop = filters.sortWithinTop;
@@ -146,6 +146,10 @@ export function filterAndRank(reels: Reel[], filters: Filters): Reel[] {
   const finalKeys = tieBreaker && ![filters.sort, withinTop].some(key => sortField(key) === sortField(tieBreaker))
     ? [withinTop, tieBreaker] : [withinTop];
   return selected.sort((a, b) => compareReels(a, b, finalKeys));
+}
+
+export function filterAndRank(reels: Reel[], filters: Filters): Reel[] {
+  return rankFilteredReels(filterReels(reels, filters), filters);
 }
 
 export interface OutlierBaseline { median: number | null; sampleSize: number }

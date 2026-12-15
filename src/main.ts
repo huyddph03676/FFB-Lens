@@ -1,13 +1,14 @@
 import './style.css';
 import { appTemplate } from './ui/template';
 import { toCsv } from './data/csv';
-import { accountDisplayLabel, dedupe, distinctAccountLabels, filterAndRank, filterReels, outlierBaselines, pageKey, reelOutlierScore, removeAccountReels, summarize } from './data/engine';
+import { accountDisplayLabel, dedupe, distinctAccountLabels, outlierBaselines, pageKey, reelOutlierScore, removeAccountReels } from './data/engine';
 import { markVideoIdsUsed, readDeletionBackup, readGroups, readReels, readUsedVideoIds, restoreDeletionBackup, toggleVideoUsed, updateReels, writeGroups } from './data/db';
 import { moveGroupMember, namedGroup, orderedGroupAccounts, placeGroupMember, renameGroup, setGroupMember, type AccountGroup } from './data/groups';
 import { browserVisibleBatch, csvFileSource, ingestSourceBatch, tiktokVisibleBatch } from './data/sources';
 import { toXlsx } from './data/xlsx';
 import { selectExportReels, type ExportScope } from './data/export-scope';
-import { filterByUsage, usedVideoCount, type UsageFilter } from './data/usage';
+import type { UsageFilter } from './data/usage';
+import { dashboardModel } from './ui/dashboard-model';
 import { reelIdentity } from './data/normalize';
 import { mergeSavedReelMetrics } from './data/reel-refresh';
 import { mergeVisibleReel } from './data/visible-reel';
@@ -25,6 +26,8 @@ import { batchAccounts, type BatchAccount, type ScanPlatform } from './browser/b
 import { parseScanLimit, type ScanLimit } from './browser/scan-limit';
 import { createScanBuffer, type ScanBuffer } from './browser/scan-buffer';
 import type { ScanUpdate } from './browser/scan-protocol';
+import { acceptScanUpdate } from './browser/scan-session';
+import { scanFinishedStatus, scanProgressStatus } from './browser/scan-status';
 import { navigateAndWait, reloadAndWait } from './browser/tab-navigation';
 import { readSavedReelSnapshot } from './browser/reel-snapshot';
 
@@ -533,59 +536,23 @@ async function stopBatchScan() {
   if (activeScan) await stopScan();
 }
 
-function paginationLabel(reason: string | undefined, httpStatus: number | undefined, language: Language): string {
-  if (reason === 'http_error' && Number.isInteger(httpStatus) && httpStatus! >= 100 && httpStatus! <= 599)
-    return language === 'vi' ? `Facebook trả HTTP ${httpStatus}` : `Facebook returned HTTP ${httpStatus}`;
-  const labels: Record<string, [string, string]> = {
-    checking: ['đang kiểm tra', 'checking'], active: ['đã nhận trang mới', 'loading pages'],
-    no_graphql: ['không thấy GraphQL', 'no GraphQL response'],
-    no_reel_list: ['không thấy phản hồi danh sách Reel', 'no Reel list response'],
-    no_cursor: ['không thấy cursor', 'no cursor'],
-    no_template: ['không nhận diện được mẫu request', 'request template not recognized'],
-    end: ['đã hết trang', 'end of list'],
-    invalid_response: ['phản hồi trang mới không hợp lệ', 'invalid next-page response'],
-    request_failed: ['request trang mới thất bại', 'next-page request failed'],
-    cursor_repeated: ['cursor bị lặp', 'repeated cursor'],
-    timeout: ['request quá thời gian', 'request timed out'],
-    network_error: ['lỗi mạng khi tải trang', 'network error while loading page'],
-    response_too_large: ['phản hồi quá lớn', 'response too large'],
-    context_changed: ['đã đổi tài khoản đang xem', 'account changed'],
-    cancelled: ['request đã bị dừng', 'request was cancelled'],
-    no_new_reels: ['hai trang liên tiếp không có Reel mới', 'two pages without new Reels']
-  };
-  return (labels[reason || 'checking'] || labels.checking)[language === 'vi' ? 0 : 1];
-}
-
 function handleScanUpdate(message: ScanUpdate, sender: { tab?: { id?: number } }) {
   const scan = activeScan;
-  if (!scan || message?.type !== 'FFB_SCAN_UPDATE' || message.scanId !== scan.id || sender.tab?.id !== scan.tabId) return;
-  scan.lastUpdate = Date.now();
-  if ((message.phase === 'progress' || message.phase === 'done') && Array.isArray(message.reels) && message.reels.length) {
-    for (const reel of message.reels) scan.seen.add(reel.reel_id);
-    scan.buffer.add(message.reels);
-  }
+  if (!scan || !acceptScanUpdate(scan, message, sender.tab?.id)) return;
   if (message.phase === 'progress' || message.phase === 'heartbeat') {
-    const d = message.diagnostics;
-    const detailVi = d ? ` · ${d.fromBrowser} từ ${scan.platform === 'tiktok' ? 'TikTok' : 'Facebook'} · views ${d.withViews}, likes ${d.withLikes}, comments ${d.withComments}, shares ${d.withShares ?? 0}, ngày ${d.withDates}${scan.platform === 'facebook' ? ` · tự tải: ${paginationLabel(d.paginationReason, d.paginationHttpStatus, 'vi')}` : ''}` : '';
-    const detailEn = d ? ` · ${d.fromBrowser} from ${scan.platform === 'tiktok' ? 'TikTok' : 'Facebook'} · views ${d.withViews}, likes ${d.withLikes}, comments ${d.withComments}, shares ${d.withShares ?? 0}, dates ${d.withDates}${scan.platform === 'facebook' ? ` · page loading: ${paginationLabel(d.paginationReason, d.paginationHttpStatus, 'en')}` : ''}` : '';
-    const effortVi = scan.platform === 'facebook' ? `${message.step} bước (${d?.pagesFetched ?? 0} trang tự tải, ${d?.scrolls ?? 0} lần cuộn)` : `${message.step} lần cuộn`;
-    const effortEn = scan.platform === 'facebook' ? `${message.step} steps (${d?.pagesFetched ?? 0} pages requested, ${d?.scrolls ?? 0} scrolls)` : `${message.step} scrolls`;
-    setScanStatus(`Đang quét: ${scan.seen.size} video nhận diện · ${effortVi}${detailVi}.`, `Scanning: ${scan.seen.size} videos found · ${effortEn}${detailEn}.`);
+    const status = scanProgressStatus(message, scan.platform, scan.seen.size);
+    setScanStatus(status.vi, status.en);
   } else if (message.phase === 'done' || message.phase === 'error') {
     activeScan = null;
     scanFinalizing = true;
     scanButtons(false);
     setScanStatus(`Đang lưu ${scan.seen.size} video đã quét…`, `Saving ${scan.seen.size} scanned videos…`);
     void scan.buffer.flush().catch(() => {}).then(() => {
-      const d = message.diagnostics;
-      const initialVi = scan.platform === 'facebook' && !batchRun ? ` Trước tải lại: ${scan.initialCount} Reel.` : '';
-      const initialEn = scan.platform === 'facebook' && !batchRun ? ` Before reload: ${scan.initialCount} Reels.` : '';
-      const paginationVi = scan.platform === 'facebook' ? ` ${d?.pagesFetched ?? 0} trang tự tải, ${d?.scrolls ?? 0} lần cuộn; tự tải: ${paginationLabel(d?.paginationReason, d?.paginationHttpStatus, 'vi')}.` : '';
-      const paginationEn = scan.platform === 'facebook' ? ` ${d?.pagesFetched ?? 0} pages requested, ${d?.scrolls ?? 0} scrolls; page loading: ${paginationLabel(d?.paginationReason, d?.paginationHttpStatus, 'en')}.` : '';
-      const detailVi = d ? `${initialVi} Bước cuối: ${d.links} liên kết ứng viên, ${d.fromBrowser} video từ ${scan.platform === 'tiktok' ? 'TikTok' : 'Facebook'}; views ${d.withViews}, likes ${d.withLikes}, comments ${d.withComments}, shares ${d.withShares ?? 0}, ngày ${d.withDates}.${paginationVi}` : initialVi;
-      const detailEn = d ? `${initialEn} Final step: ${d.links} candidate links, ${d.fromBrowser} videos from ${scan.platform === 'tiktok' ? 'TikTok' : 'Facebook'}; views ${d.withViews}, likes ${d.withLikes}, comments ${d.withComments}, shares ${d.withShares ?? 0}, dates ${d.withDates}.${paginationEn}` : initialEn;
       if (scan.ingestError) setScanStatus(scan.ingestError, translateError(scan.ingestError, 'en'));
-      else setScanStatus(`${message.phase === 'error' ? 'Quét lỗi' : 'Đã quét'}: ${scan.seen.size} video nhận diện.${detailVi} ${message.reason} Kết quả chỉ phản ánh phần đã quét.`, `${message.phase === 'error' ? 'Scan failed' : 'Scan complete'}: ${scan.seen.size} videos found.${detailEn} ${translateError(message.reason, 'en')} Results cover only content reached during the scan.`);
+      else {
+        const status = scanFinishedStatus(message, scan.platform, scan.seen.size, scan.initialCount, !!batchRun);
+        setScanStatus(status.vi, status.en);
+      }
     }).catch(error => {
       scan.ingestError = error instanceof Error ? error.message : 'Không lưu được kết quả quét.';
       setScanStatus(scan.ingestError, translateError(scan.ingestError, 'en'));
@@ -940,22 +907,18 @@ function render() {
   const advancedActive = el('advanced-active');
   advancedActive.hidden = advancedCount === 0;
   advancedActive.textContent = advancedCount ? t(`${advancedCount} đang áp dụng`, `${advancedCount} active`) : '';
-  const rankingReels = filterByUsage(allReels, usedVideoIds, usageFilter);
-  visibleReels = filterAndRank(rankingReels, filters);
-  const allFiltered = filterReels(rankingReels, filters);
-  const baselines = outlierBaselines(allReels, filters);
-  visibleScores = visibleReels.map(reel => reelOutlierScore(reel, baselines));
-  const stats = summarize(allFiltered);
+  const model = dashboardModel(allReels, usedVideoIds, usageFilter, filters);
+  visibleReels = model.visibleReels;
+  visibleScores = model.visibleScores;
+  const { allFiltered, stats, dated, maxReel, usedCount } = model;
   el('stat-count').textContent = numberFormat.format(stats.total);
   el('stat-views').textContent = compactFormat.format(stats.totalViews);
   el('stat-median').textContent = stats.median === null ? '—' : compactFormat.format(stats.median);
   el('stat-coverage').textContent = t(`${stats.withViews}/${stats.total} có views`, `${stats.withViews}/${stats.total} with views`);
   el('stat-mean').textContent = stats.mean === null ? '—' : compactFormat.format(stats.mean);
   el('stat-max').textContent = stats.max === null ? '—' : compactFormat.format(stats.max);
-  const dated = allFiltered.filter(reel => reel.published_at !== null).length;
   el('stat-dates').textContent = numberFormat.format(dated);
   el('stat-date-coverage').textContent = `${dated}/${stats.total} videos`;
-  const maxReel = stats.max === null ? null : allFiltered.find(reel => reel.views === stats.max);
   el('highlight').hidden = !maxReel;
   if (maxReel) {
     el('highlight-title').textContent = maxReel.caption || maxReel.reel_url;
@@ -966,7 +929,6 @@ function render() {
     `Phạm vi thống kê: ${numberFormat.format(allFiltered.length)} video sau bộ lọc trên ${numberFormat.format(allReels.length)} video đã lưu. Bảng giới hạn Top ${filters.top}.${filters.range !== 'all' ? ' Video thiếu ngày đăng không xuất hiện khi lọc thời gian.' : ''}`,
     `Scope: ${numberFormat.format(allFiltered.length)} videos after filters out of ${numberFormat.format(allReels.length)} saved. The list shows Top ${filters.top}.${filters.range !== 'all' ? ' Videos without a posted date are excluded by time filters.' : ''}`
   );
-  const usedCount = usedVideoCount(allReels, usedVideoIds);
   el('data-count').textContent = t(`${numberFormat.format(allReels.length)} video đã lưu · ${numberFormat.format(usedCount)} đã dùng`, `${numberFormat.format(allReels.length)} videos saved · ${numberFormat.format(usedCount)} used`);
   const restoreButton = el<HTMLButtonElement>('restore-deletion-button');
   restoreButton.hidden = deletionBackupCount === 0;

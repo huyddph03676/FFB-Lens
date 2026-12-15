@@ -51,7 +51,10 @@ public/manifest.json       MV3 manifest; sidePanel, activeTab, scripting, option
 public/service-worker.js   opens the side panel when the extension icon is clicked
 src/main.ts                side-panel state, scan coordination, filters, and export
 src/ui/template.ts         side-panel HTML template
+src/ui/dashboard-model.ts  filtered rankings and statistics for one render
 src/browser/scan-protocol.ts shared scan messages and diagnostics
+src/browser/scan-session.ts validates scan updates and buffers Reel progress
+src/browser/scan-status.ts bilingual scan progress and completion messages
 src/browser/tab-navigation.ts tab load and navigation waits
 src/browser/reel-snapshot.ts reads metrics from one Facebook Reel tab
 src/i18n.ts                English UI and error-message translations
