@@ -2,6 +2,7 @@ import type { Reel } from '../types';
 import type { AccountGroup } from './groups';
 import { dedupe } from './engine';
 import { reelIdentity } from './normalize';
+import { planReelWrites } from './reel-writes';
 
 const DB_NAME = 'ffb-lens';
 const STORE = 'reels';
@@ -136,9 +137,11 @@ export async function restoreDeletionBackup(): Promise<Reel[] | null> {
       const currentRequest = reelStore.getAll();
       currentRequest.onsuccess = () => {
         try {
-          restored = dedupe([...backup.reels, ...(currentRequest.result as Reel[])]);
-          reelStore.clear();
-          restored.forEach(reel => reelStore.put(reel));
+          const current = currentRequest.result as Reel[];
+          restored = dedupe([...backup.reels, ...current]);
+          const changes = planReelWrites(current, restored);
+          changes.remove.forEach(url => reelStore.delete(url));
+          changes.put.forEach(reel => reelStore.put(reel));
           backupStore.delete('latest');
         } catch (error) { failure = error; tx.abort(); }
       };
@@ -169,8 +172,9 @@ export async function updateReels(
           const deleted = current.filter(reel => !kept.has(reel.reel_url));
           if (deleted.length) tx.objectStore(BACKUP_STORE).put({ id: 'latest', reels: deleted, createdAt: new Date().toISOString() } satisfies DeletionBackup);
         }
-        store.clear();
-        next.forEach(reel => store.put(reel));
+        const changes = planReelWrites(current, next);
+        changes.remove.forEach(url => store.delete(url));
+        changes.put.forEach(reel => store.put(reel));
       } catch (error) { failure = error; tx.abort(); }
     };
     tx.oncomplete = () => { db.close(); resolve(next); };

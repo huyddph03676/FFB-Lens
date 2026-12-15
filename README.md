@@ -49,11 +49,17 @@ npm run build
 ```
 public/manifest.json       MV3 manifest; sidePanel, activeTab, scripting, optional Facebook/TikTok host access
 public/service-worker.js   opens the side panel when the extension icon is clicked
-src/main.ts                dashboard, scanning, import, filters, and export
+src/main.ts                side-panel state, scan coordination, filters, and export
+src/ui/template.ts         side-panel HTML template
+src/browser/scan-protocol.ts shared scan messages and diagnostics
+src/browser/tab-navigation.ts tab load and navigation waits
+src/browser/reel-snapshot.ts reads metrics from one Facebook Reel tab
 src/i18n.ts                English UI and error-message translations
 src/data/csv.ts            CSV parsing, writing, and column mapping
 src/data/normalize.ts      counts, URLs, dates, and Reel identity
 src/data/engine.ts         deduplication, filtering, ranking, and statistics
+src/data/visible-reel.ts   merges partial video observations from the tab
+src/data/reel-writes.ts    plans changed IndexedDB records for each update
 src/data/sources.ts        source contract, CSV adapter, and ingestion validation
 src/data/account-context.ts account URL context
 src/data/groups.ts        named account group operations

@@ -1,6 +1,7 @@
 import type { VisibleReel } from '../facebook/extract';
 import { isTikTokVideoResponseUrl, tiktokProfileContext } from './context';
 import { parseTikTokItems } from './parse';
+import { mergeVisibleReel, sameVisibleReel } from '../data/visible-reel';
 
 type ObserverWindow = Window & { __ffbLensTikTokObserver?: boolean };
 const page = window as ObserverWindow;
@@ -22,17 +23,8 @@ if (!page.__ffbLensTikTokObserver) {
     const changed: VisibleReel[] = [];
     for (const reel of parseTikTokItems(body, context.username)) {
       const old = stored.get(reel.reel_id);
-      const merged = old ? {
-        ...old,
-        account_name: reel.account_name || old.account_name,
-        caption: reel.caption || old.caption,
-        views: reel.views ?? old.views,
-        likes: reel.likes ?? old.likes,
-        comments: reel.comments ?? old.comments,
-        shares: reel.shares ?? old.shares,
-        published_at: reel.published_at || old.published_at
-      } : reel;
-      if (!old || JSON.stringify(old) !== JSON.stringify(merged)) {
+      const merged = old ? mergeVisibleReel(old, reel) : reel;
+      if (!old || !sameVisibleReel(old, merged)) {
         stored.set(reel.reel_id, merged);
         changed.push(merged);
       }

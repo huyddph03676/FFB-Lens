@@ -2,6 +2,7 @@ import { isReelsTab, type VisibleReel } from './extract';
 import { parsePageReelsResponse } from './graph';
 import { facebookReelsContext } from './context';
 import { hasReelsCursorVariable, nextReelsRequestBody, reelsPageInfo, type ReelsPageInfo } from './pagination';
+import { mergeVisibleReel, sameVisibleReel } from '../data/visible-reel';
 
 type RequestTemplate = { url: string; body: string; headers: [string, string][] };
 
@@ -51,17 +52,8 @@ if (!page.__ffbLensObserverInstalled) {
     const changed: VisibleReel[] = [];
     for (const reel of reels) {
       const old = stored.get(reel.reel_id);
-      const combined = old ? {
-        ...old,
-        account_name: reel.account_name || old.account_name,
-        caption: reel.caption || old.caption,
-        views: reel.views ?? old.views,
-        likes: reel.likes ?? old.likes,
-        comments: reel.comments ?? old.comments,
-        shares: reel.shares ?? old.shares,
-        published_at: reel.published_at || old.published_at
-      } : reel;
-      if (!old || JSON.stringify(old) !== JSON.stringify(combined)) {
+      const combined = old ? mergeVisibleReel(old, reel) : reel;
+      if (!old || !sameVisibleReel(old, combined)) {
         stored.set(reel.reel_id, combined);
         changed.push(combined);
       }

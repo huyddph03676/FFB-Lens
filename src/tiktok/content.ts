@@ -3,23 +3,25 @@ import type { VisibleReel } from '../facebook/extract';
 import { tiktokProfileContext } from './context';
 import { parseTikTokItems, parseTikTokProfileName, visibleTikTokVideo } from './parse';
 import { MAX_SCAN_DURATION_MS, MAX_SCANNED_VIDEOS, parseScanLimit, scanStepLimit, type ScanLimit } from '../browser/scan-limit';
+import { sameVisibleReel } from '../data/visible-reel';
+import type { ScanCommand, ScanDiagnostics, ScanUpdate } from '../browser/scan-protocol';
 
-type ScanMessage = { type: 'FFB_START'; scanId: string; maxSteps: ScanLimit } | { type: 'FFB_STOP'; scanId: string };
 type ScanState = { scanId: string; stopped: boolean };
 type ScanWindow = Window & { __ffbLensTikTokScan?: { active: ScanState | null; installed: boolean; accountName: string; metadata: Map<string, VisibleReel> } };
-type Diagnostics = { links: number; recognized: number; withViews: number; withLikes: number; withComments: number; withShares: number; withDates: number; fromBrowser: number; scrollTop: number; scrollHeight: number };
+type Diagnostics = ScanDiagnostics;
 
 declare const chrome: {
   runtime: {
-    onMessage: { addListener(listener: (message: ScanMessage, sender: unknown, sendResponse: (response: unknown) => void) => void): void };
+    onMessage: { addListener(listener: (message: ScanCommand, sender: unknown, sendResponse: (response: unknown) => void) => void): void };
     sendMessage(message: unknown): Promise<unknown>;
   };
 };
 
 const state = (window as ScanWindow).__ffbLensTikTokScan ||= { active: null, installed: false, accountName: '', metadata: new Map() };
 
-function send(scanId: string, phase: string, reels: VisibleReel[], step: number, reason = '', diagnostics?: Diagnostics) {
-  void chrome.runtime.sendMessage({ type: 'FFB_SCAN_UPDATE', scanId, phase, reels, step, reason, diagnostics }).catch(() => {});
+function send(scanId: string, phase: ScanUpdate['phase'], reels: VisibleReel[], step: number, reason = '', diagnostics?: Diagnostics) {
+  const message: ScanUpdate = { type: 'FFB_SCAN_UPDATE', scanId, phase, reels, step, reason, diagnostics };
+  void chrome.runtime.sendMessage(message).catch(() => {});
 }
 
 function readHydration() {
@@ -125,7 +127,7 @@ async function run(scan: ScanState, maxSteps: ScanLimit) {
         const old = seen.get(item.reel_id);
         if (!old && seen.size >= MAX_SCANNED_VIDEOS) continue;
         if (!old) newVideos++;
-        if (!old || JSON.stringify(old) !== JSON.stringify(item)) { seen.set(item.reel_id, item); changed.push(item); }
+        if (!old || !sameVisibleReel(old, item)) { seen.set(item.reel_id, item); changed.push(item); }
       }
       if (changed.length) send(scan.scanId, 'progress', changed, step, '', diagnostics);
       if (seen.size >= MAX_SCANNED_VIDEOS) { reason = 'Đã đạt giới hạn 1.500 video.'; break; }
