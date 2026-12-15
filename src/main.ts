@@ -3,12 +3,16 @@ import { appTemplate } from './ui/template';
 import { toCsv } from './data/csv';
 import { accountDisplayLabel, dedupe, distinctAccountLabels, outlierBaselines, pageKey, reelOutlierScore, removeAccountReels } from './data/engine';
 import { markVideoIdsUsed, readDeletionBackup, readGroups, readReels, readUsedVideoIds, restoreDeletionBackup, toggleVideoUsed, updateReels, writeGroups } from './data/db';
-import { moveGroupMember, namedGroup, orderedGroupAccounts, placeGroupMember, renameGroup, setGroupMember, type AccountGroup } from './data/groups';
+import { namedGroup, orderedGroupAccounts, renameGroup, setGroupMember, type AccountGroup } from './data/groups';
 import { browserVisibleBatch, csvFileSource, ingestSourceBatch, tiktokVisibleBatch } from './data/sources';
 import { toXlsx } from './data/xlsx';
 import { selectExportReels, type ExportScope } from './data/export-scope';
 import type { UsageFilter } from './data/usage';
 import { dashboardModel } from './ui/dashboard-model';
+import { addText } from './ui/dom';
+import { createGroupManagerView } from './ui/group-manager';
+import { createReelCard, reelRefreshKey } from './ui/reel-card';
+import { createStaticTranslations } from './ui/static-translations';
 import { reelIdentity } from './data/normalize';
 import { mergeSavedReelMetrics } from './data/reel-refresh';
 import { mergeVisibleReel } from './data/visible-reel';
@@ -75,20 +79,7 @@ let language: Language = localStorage.getItem('ffb-lens-language') === 'en' ? 'e
 let numberFormat = new Intl.NumberFormat(language === 'en' ? 'en-US' : 'vi-VN', { maximumFractionDigits: 1 });
 let compactFormat = new Intl.NumberFormat(language === 'en' ? 'en-US' : 'vi-VN', { notation: 'compact', maximumFractionDigits: 1 });
 const t = (vi: string, en: string): string => language === 'en' ? en : vi;
-const staticText: Array<{ node: Text; vi: string }> = [];
-const staticAttributes: Array<{ node: Element; name: string; vi: string }> = [];
-const walker = document.createTreeWalker(app, NodeFilter.SHOW_TEXT);
-while (walker.nextNode()) {
-  const node = walker.currentNode as Text;
-  const vi = node.nodeValue?.trim() || '';
-  if (englishUi[vi]) staticText.push({ node, vi });
-}
-for (const node of Array.from(app.querySelectorAll('*'))) {
-  for (const name of ['placeholder', 'title', 'aria-label']) {
-    const vi = node.getAttribute(name);
-    if (vi && englishUi[vi]) staticAttributes.push({ node, name, vi });
-  }
-}
+const staticTranslations = createStaticTranslations(app, englishUi);
 let scanStatus = {
   vi: 'Chưa quét. Chrome sẽ hỏi quyền đọc Facebook hoặc TikTok khi bạn bấm Quét lần đầu.',
   en: 'No scan yet. Chrome will ask for Facebook or TikTok access on the first scan.'
@@ -103,11 +94,7 @@ function applyLanguage(next: Language) {
   localStorage.setItem('ffb-lens-language', next);
   document.documentElement.lang = next;
   el<HTMLSelectElement>('language-select').value = next;
-  for (const { node, vi } of staticText) {
-    const current = node.nodeValue || '';
-    node.nodeValue = current.replace(current.trim(), next === 'en' ? englishUi[vi] : vi);
-  }
-  for (const { node, name, vi } of staticAttributes) node.setAttribute(name, next === 'en' ? englishUi[vi] : vi);
+  staticTranslations.apply(next);
   el<HTMLAnchorElement>('privacy-link').href = next === 'en' ? './privacy-en.html' : './privacy.html';
   numberFormat = new Intl.NumberFormat(next === 'en' ? 'en-US' : 'vi-VN', { maximumFractionDigits: 1 });
   compactFormat = new Intl.NumberFormat(next === 'en' ? 'en-US' : 'vi-VN', { notation: 'compact', maximumFractionDigits: 1 });
@@ -128,8 +115,6 @@ const reelRefreshStatus = new Map<string, { vi: string; en: string; error: boole
 let deletionBackupCount = 0;
 let accountGroups: AccountGroup[] = [];
 let groupBusy = false;
-let draggedGroupMember: { groupId: string; key: string } | null = null;
-let renderedGroupId = '';
 let groupStatus = { vi: '', en: '' };
 let visibleReels: Reel[] = [];
 let visibleScores: (number | null)[] = [];
@@ -639,104 +624,12 @@ function setGroupStatus(vi: string, en = translateError(vi, 'en')) {
   el('group-status').textContent = t(vi, en);
 }
 
-function clearGroupDropTargets() {
-  for (const row of Array.from(el<HTMLUListElement>('group-members').querySelectorAll('li'))) {
-    delete row.dataset.dropPosition;
-  }
-}
-
-function clearGroupDragVisuals() {
-  clearGroupDropTargets();
-  for (const row of Array.from(el<HTMLUListElement>('group-members').querySelectorAll('li'))) row.classList.remove('group-dragging');
-}
+const groupManagerView = createGroupManagerView(app, t, (groups, selectedId, vi, en) => {
+  void updateGroups(groups, selectedId, vi, en);
+});
 
 function renderGroupManager() {
-  const group = accountGroups.find(item => item.id === el<HTMLSelectElement>('group-manage-select').value);
-  el('group-manage').hidden = accountGroups.length === 0;
-  const labels = new Map(videoAccountOptions());
-  const accountOptions = [...labels].filter(([key]) => !group?.accountKeys.includes(key))
-    .sort((a, b) => a[1].localeCompare(b[1], language));
-  populateFilter('group-account-select', accountOptions, t('Chọn tài khoản', 'Choose account'));
-  const members = el<HTMLUListElement>('group-members');
-  const previousScroll = renderedGroupId === group?.id ? members.scrollTop : 0;
-  members.replaceChildren();
-  renderedGroupId = group?.id || '';
-  const disabled = groupBusy || !!batchRun || deletingAccount;
-  members.ondragover = event => {
-    if (disabled || draggedGroupMember?.groupId !== group?.id) return;
-    const rect = members.getBoundingClientRect();
-    if (event.clientY < rect.top + 24) members.scrollTop -= 14;
-    else if (event.clientY > rect.bottom - 24) members.scrollTop += 14;
-  };
-  if (group) {
-    for (const [index, key] of group.accountKeys.entries()) {
-      const row = document.createElement('li');
-      const label = labels.get(key) || key.replace(/^(?:url:|name:)/u, '');
-      const handle = addText(row, 'span', 'group-drag-handle', '⋮⋮');
-      handle.draggable = !disabled;
-      handle.title = t('Kéo để đổi thứ tự', 'Drag to reorder');
-      handle.setAttribute('aria-hidden', 'true');
-      handle.addEventListener('dragstart', event => {
-        if (disabled || !event.dataTransfer) { event.preventDefault(); return; }
-        draggedGroupMember = { groupId: group.id, key };
-        event.dataTransfer.effectAllowed = 'move';
-        event.dataTransfer.setData('text/plain', 'ffb-lens-account');
-        row.classList.add('group-dragging');
-      });
-      handle.addEventListener('dragend', () => { draggedGroupMember = null; clearGroupDragVisuals(); });
-      row.addEventListener('dragover', event => {
-        if (disabled || draggedGroupMember?.groupId !== group.id || draggedGroupMember.key === key) return;
-        event.preventDefault();
-        if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
-        clearGroupDropTargets();
-        const rect = row.getBoundingClientRect();
-        row.dataset.dropPosition = event.clientY < rect.top + rect.height / 2 ? 'before' : 'after';
-      });
-      row.addEventListener('drop', event => {
-        const dragged = draggedGroupMember;
-        if (disabled || !dragged || dragged.groupId !== group.id || dragged.key === key) return;
-        event.preventDefault();
-        const position = row.dataset.dropPosition === 'after' ? 'after' : 'before';
-        draggedGroupMember = null;
-        clearGroupDragVisuals();
-        const next = placeGroupMember(accountGroups, group.id, dragged.key, key, position);
-        if (next !== accountGroups) void updateGroups(next, group.id, 'Đã đổi thứ tự tài khoản trong nhóm.', 'Account order updated.');
-      });
-      addText(row, 'span', 'group-member-name', label);
-      const actions = document.createElement('div');
-      actions.className = 'group-member-actions';
-      for (const [direction, symbol] of [[-1, '↑'], [1, '↓']] as const) {
-        const move = document.createElement('button');
-        move.type = 'button';
-        move.className = 'group-move';
-        move.textContent = symbol;
-        move.setAttribute('aria-label', t(`${direction === -1 ? 'Đưa lên' : 'Đưa xuống'}: ${label}`, `Move ${direction === -1 ? 'up' : 'down'}: ${label}`));
-        move.title = t(direction === -1 ? 'Đưa lên' : 'Đưa xuống', direction === -1 ? 'Move up' : 'Move down');
-        move.disabled = disabled || (direction === -1 ? index === 0 : index === group.accountKeys.length - 1);
-        move.addEventListener('click', () => void updateGroups(moveGroupMember(accountGroups, group.id, key, direction), group.id,
-          'Đã đổi thứ tự tài khoản trong nhóm.', 'Account order updated.'));
-        actions.append(move);
-      }
-      const remove = document.createElement('button');
-      remove.type = 'button';
-      remove.className = 'text-button';
-      remove.textContent = t('Bỏ', 'Remove');
-      remove.title = t('Bỏ tài khoản khỏi nhóm', 'Remove account from group');
-      remove.disabled = disabled;
-      remove.addEventListener('click', () => void updateGroups(setGroupMember(accountGroups, group.id, key, false), group.id, 'Đã bỏ tài khoản khỏi nhóm.', 'Account removed from group.'));
-      actions.append(remove);
-      row.append(actions);
-      members.append(row);
-    }
-  }
-  if (group && !group.accountKeys.length) addText(members, 'li', 'group-empty', t('Nhóm chưa có tài khoản.', 'No accounts in this group yet.'));
-  members.scrollTop = previousScroll;
-  el<HTMLButtonElement>('group-create').disabled = disabled;
-  el<HTMLButtonElement>('group-rename').disabled = disabled || !group;
-  el<HTMLButtonElement>('group-delete').disabled = disabled || !group;
-  el<HTMLButtonElement>('group-add').disabled = disabled || !group || !el<HTMLSelectElement>('group-account-select').value;
-  el<HTMLSelectElement>('group-manage-select').disabled = disabled;
-  el<HTMLSelectElement>('group-account-select').disabled = disabled || !group;
+  groupManagerView.render(accountGroups, videoAccountOptions(), groupBusy || !!batchRun || deletingAccount, language);
 }
 
 async function updateGroups(next: AccountGroup[], selectedId: string, vi: string, en: string): Promise<boolean> {
@@ -826,26 +719,6 @@ function selectedAccountDeletion(): { key: string; label: string; videos: number
   return { key, label: (select.selectedOptions[0]?.textContent || key).replace(/\s+/gu, ' ').trim().slice(0, 240), videos };
 }
 
-function addText(parent: HTMLElement, tag: string, className: string, value: string): HTMLElement {
-  const child = document.createElement(tag);
-  child.className = className;
-  child.textContent = value;
-  parent.append(child);
-  return child;
-}
-
-function itemDeleteButton(url: string): HTMLButtonElement {
-  const button = document.createElement('button');
-  button.type = 'button';
-  button.className = 'item-delete';
-  button.dataset.deleteItem = 'video';
-  button.textContent = t('Xóa', 'Delete');
-  button.setAttribute('aria-label', t('Xóa video này', 'Delete this video'));
-  button.disabled = deletionLocked();
-  button.addEventListener('click', () => void deleteSavedItem(url));
-  return button;
-}
-
 async function toggleUsed(reel: Reel) {
   const id = reelIdentity(reel);
   if (usageBusy.has(id)) return;
@@ -861,10 +734,6 @@ async function toggleUsed(reel: Reel) {
     usageBusy.delete(id);
     render();
   }
-}
-
-function reelRefreshKey(reel: Reel): string {
-  return `${reelIdentity(reel)}|${pageKey(reel) || ''}`;
 }
 
 async function refreshSavedReel(reel: Reel) {
@@ -951,57 +820,19 @@ function render() {
     list.append(empty);
     return;
   }
+  const locked = deletionLocked();
   visibleReels.forEach((reel, i) => {
-    const row = document.createElement('article');
-    const id = reelIdentity(reel);
-    const refreshKey = reelRefreshKey(reel);
-    const used = usedVideoIds.has(id);
-    row.className = `reel-card${used ? ' used' : ''}`;
-    const top = document.createElement('div'); top.className = 'reel-top';
-    addText(top, 'span', 'rank', String(i + 1).padStart(2, '0'));
-    const identity = document.createElement('div'); identity.className = 'reel-identity';
-    addText(identity, 'strong', '', reel.caption || t('Video không có caption', 'Video without a caption'));
-    addText(identity, 'span', '', `${accountDisplayLabel(pageKey(reel) || '', reel.page_name || t('Chưa rõ Page', 'Unknown Page'))} · ${reel.published_at ? new Date(reel.published_at).toLocaleDateString(language === 'en' ? 'en-US' : 'vi-VN') : t('Chưa có ngày đăng', 'No posted date')}`);
-    top.append(identity);
-    const link = document.createElement('a'); link.className = 'open-link'; link.href = reel.reel_url; link.target = '_blank'; link.rel = 'noopener noreferrer'; link.textContent = '↗'; link.title = t('Mở video gốc', 'Open original video');
-    top.append(link, itemDeleteButton(reel.reel_url)); row.append(top);
-    const metrics = document.createElement('div'); metrics.className = 'metrics';
-    const entries: [string, number | null][] = [['VIEWS', reel.views], ['LIKES', reel.likes], ['COMMENTS', reel.comments], ['SHARES', reel.shares]];
-    entries.forEach(([label, value]) => { const metric = document.createElement('div'); addText(metric, 'span', '', label); addText(metric, 'strong', '', value === null ? '—' : compactFormat.format(value)); metrics.append(metric); });
-    row.append(metrics);
-    const foot = document.createElement('div'); foot.className = 'reel-foot';
-    const score = visibleScores[i];
-    addText(foot, 'span', 'score', score === null ? 'Outlier —' : `Outlier ${numberFormat.format(score)}×`);
-    addText(foot, 'span', 'source', `${sourceLabel(reel.source)} · ${new Date(reel.collected_at).toLocaleDateString(language === 'en' ? 'en-US' : 'vi-VN')}`);
-    row.append(foot);
-    const usedButton = document.createElement('button');
-    usedButton.type = 'button';
-    usedButton.className = 'usage-toggle';
-    usedButton.setAttribute('aria-pressed', String(used));
-    usedButton.setAttribute('aria-label', t(used ? 'Bỏ đánh dấu đã dùng' : 'Đánh dấu video đã dùng', used ? 'Mark video as unused' : 'Mark video as used'));
-    usedButton.textContent = t(used ? '✓ Đã dùng · Bỏ đánh dấu' : '○ Đánh dấu đã dùng', used ? '✓ Used · Mark unused' : '○ Mark as used');
-    usedButton.disabled = usageBusy.has(id);
-    usedButton.addEventListener('click', () => void toggleUsed(reel));
-    const actions = document.createElement('div');
-    actions.className = 'reel-actions';
-    actions.append(usedButton);
-    if (reelIdFromUrl(reel.reel_url)) {
-      const refresh = document.createElement('button');
-      refresh.type = 'button';
-      refresh.className = 'reel-refresh';
-      refresh.textContent = t(refreshingReelKey === refreshKey ? 'Đang đọc…' : '↻ Cập nhật', refreshingReelKey === refreshKey ? 'Reading…' : '↻ Update');
-      refresh.title = t('Đọc lại số liệu từ trang Reel này', 'Read metrics from this Reel page again');
-      refresh.disabled = deletionLocked() || !!refreshingReelKey;
-      refresh.addEventListener('click', () => void refreshSavedReel(reel));
-      actions.append(refresh);
-    }
-    row.append(actions);
-    const refreshStatus = reelRefreshStatus.get(refreshKey);
-    if (refreshStatus) {
-      const status = addText(row, 'p', `reel-refresh-status${refreshStatus.error ? ' error' : ''}`, t(refreshStatus.vi, refreshStatus.en));
-      status.setAttribute('role', 'status');
-    }
-    list.append(row);
+    list.append(createReelCard(reel, i + 1, visibleScores[i], {
+      language, t, numberFormat, compactFormat, sourceLabel,
+      used: usedVideoIds.has(reelIdentity(reel)),
+      usageBusy: usageBusy.has(reelIdentity(reel)),
+      deletionLocked: locked,
+      refreshingReelKey,
+      refreshStatus: reelRefreshStatus.get(reelRefreshKey(reel)),
+      onDelete: url => { void deleteSavedItem(url); },
+      onToggleUsed: item => { void toggleUsed(item); },
+      onRefresh: item => { void refreshSavedReel(item); }
+    }));
   });
 }
 

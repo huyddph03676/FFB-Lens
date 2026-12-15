@@ -52,6 +52,11 @@ public/service-worker.js   opens the side panel when the extension icon is click
 src/main.ts                side-panel state, scan coordination, filters, and export
 src/ui/template.ts         side-panel HTML template
 src/ui/dashboard-model.ts  filtered rankings and statistics for one render
+src/ui/group-manager.ts    account group controls and drag ordering
+src/ui/reel-card.ts        video result cards and row actions
+src/ui/static-translations.ts binds static template text for language changes
+src/ui/dom.ts              small DOM text helper
+src/style.css              formatted dashboard and responsive styles
 src/browser/scan-protocol.ts shared scan messages and diagnostics
 src/browser/scan-session.ts validates scan updates and buffers Reel progress
 src/browser/scan-status.ts bilingual scan progress and completion messages
