@@ -45,3 +45,4 @@ body{min-width:0}
 .usage-toggle:hover{background:#2a4028}
 .usage-toggle[aria-pressed="true"]{border-color:#8eae59;background:#304527;color:#e1ffac}
 .usage-toggle:focus-visible{outline:2px solid #d1fa67;outline-offset:2px}
+.reel-actions{display:flex;align-items:stretch;gap:7px;margin-top:10px}.reel-actions .usage-toggle{flex:1;min-width:0;width:auto;margin-top:0}.reel-refresh{flex:none;border:1px solid #536c3d;border-radius:7px;background:#263b29;color:#d1fa67;padding:8px 10px;font-size:11px;font-weight:800}.reel-refresh:hover:not(:disabled){background:#344f32}.reel-refresh:focus-visible{outline:2px solid #d1fa67;outline-offset:2px}.reel-refresh-status{margin:8px 0 0;color:#aaca9f;font-size:10px;line-height:1.45}.reel-refresh-status.error{color:#edb4a7}

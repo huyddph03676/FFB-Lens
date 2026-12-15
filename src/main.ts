@@ -8,9 +8,11 @@ import { toXlsx } from './data/xlsx';
 import { selectExportReels, type ExportScope } from './data/export-scope';
 import { filterByUsage, usedVideoCount, type UsageFilter } from './data/usage';
 import { reelIdentity } from './data/normalize';
+import { mergeSavedReelMetrics } from './data/reel-refresh';
 import { pageContextFromTab } from './data/account-context';
 import { isReelsTab, reelIdFromUrl, type VisibleReel } from './facebook/extract';
 import { readCoverFromOpenReel, type ReelCover } from './facebook/cover';
+import { readReelMetricsFromOpenTab, type ReelMetricsSnapshot } from './facebook/detail';
 import { facebookReelsContext } from './facebook/context';
 import { isDisplayAccountName } from './facebook/name';
 import { tiktokProfileContext } from './tiktok/context';
@@ -24,7 +26,7 @@ import { createScanBuffer, type ScanBuffer } from './browser/scan-buffer';
 declare const chrome: {
   tabs?: {
     query(queryInfo: { active: boolean; currentWindow?: boolean; lastFocusedWindow?: boolean }): Promise<Array<{ id?: number; url?: string }>>;
-    create(options: { active: boolean }): Promise<{ id?: number }>;
+    create(options: { active: boolean; url?: string }): Promise<{ id?: number }>;
     update(tabId: number, options: { url: string }): Promise<unknown>;
     remove(tabId: number): Promise<void>;
     sendMessage(tabId: number, message: unknown): Promise<unknown>;
@@ -35,7 +37,9 @@ declare const chrome: {
     };
   };
   scripting?: {
-    executeScript(options: { target: { tabId: number }; files: string[] } | { target: { tabId: number }; func: typeof readCoverFromOpenReel }): Promise<Array<{ result?: ReelCover | null }>>;
+    executeScript(options: { target: { tabId: number }; files: string[] }): Promise<Array<{ result?: unknown }>>;
+    executeScript(options: { target: { tabId: number }; func: typeof readCoverFromOpenReel }): Promise<Array<{ result?: ReelCover | null }>>;
+    executeScript(options: { target: { tabId: number }; func: typeof readReelMetricsFromOpenTab }): Promise<Array<{ result?: ReelMetricsSnapshot | null }>>;
     getRegisteredContentScripts(options: { ids: string[] }): Promise<Array<{ id: string }>>;
     registerContentScripts(scripts: Array<{ id: string; js: string[]; matches: string[]; runAt: 'document_start'; world: 'MAIN'; persistAcrossSessions: boolean }>): Promise<void>;
   };
@@ -233,6 +237,8 @@ function applyLanguage(next: Language) {
 let allReels: Reel[] = [];
 let usedVideoIds = new Set<string>();
 const usageBusy = new Set<string>();
+let refreshingReelKey: string | null = null;
+const reelRefreshStatus = new Map<string, { vi: string; en: string; error: boolean }>();
 let deletionBackupCount = 0;
 let accountGroups: AccountGroup[] = [];
 let groupBusy = false;
@@ -316,7 +322,7 @@ function updateBatchCoverage() {
     `${count} tài khoản ${platform === 'facebook' ? 'Facebook' : 'TikTok'} có URL để quét. Mỗi lần chỉ mở một tab; hãy giữ bảng điều khiển này mở.`,
     `${count} ${platform === 'facebook' ? 'Facebook' : 'TikTok'} accounts have scannable URLs. One tab opens at a time; keep this panel open.`
   );
-  el<HTMLButtonElement>('batch-start').disabled = !count || !!batchRun || !!activeScan || scanStarting || scanFinalizing || deletingAccount || coverBusy || groupBusy;
+  el<HTMLButtonElement>('batch-start').disabled = !count || !!batchRun || !!activeScan || scanStarting || scanFinalizing || deletingAccount || coverBusy || groupBusy || !!refreshingReelKey;
 }
 
 function validPageContext(): string | null {
@@ -435,7 +441,7 @@ async function copyCoverUrl() {
 }
 
 function scanButtons(running: boolean) {
-  const busy = running || !!activeScan || scanStarting || scanFinalizing || !!batchRun || deletingAccount || coverBusy || groupBusy;
+  const busy = running || !!activeScan || scanStarting || scanFinalizing || !!batchRun || deletingAccount || coverBusy || groupBusy || !!refreshingReelKey;
   el<HTMLButtonElement>('scan-start').disabled = busy;
   el<HTMLButtonElement>('scan-stop').disabled = !activeScan || !!batchRun || scanFinalizing;
   el<HTMLButtonElement>('batch-stop').disabled = !batchRun || batchRun.stopRequested;
@@ -556,8 +562,9 @@ async function runInjectedScan(tabId: number, pageUrl: string, platform: ScanPla
 }
 
 async function startScan() {
-  if (activeScan || scanStarting || scanFinalizing || batchRun || deletingAccount) return;
+  if (activeScan || scanStarting || scanFinalizing || batchRun || deletingAccount || refreshingReelKey) return;
   scanStarting = true;
+  reelRefreshStatus.clear();
   scanButtons(true);
   try {
     if (typeof chrome === 'undefined' || !chrome.tabs || !chrome.scripting || !chrome.permissions) throw new Error('Quét video chỉ hoạt động trong Chrome Extension.');
@@ -610,7 +617,7 @@ async function stopScan() {
 }
 
 async function startBatchScan() {
-  if (batchRun || activeScan || scanStarting || scanFinalizing || deletingAccount || groupBusy) return;
+  if (batchRun || activeScan || scanStarting || scanFinalizing || deletingAccount || groupBusy || refreshingReelKey) return;
   const platform = el<HTMLSelectElement>('batch-platform').value as ScanPlatform;
   const accounts = batchAccountList();
   if (!accounts.length) {
@@ -623,6 +630,7 @@ async function startBatchScan() {
   }
   const tabs = chrome.tabs;
   const run: BatchRun = { platform, total: accounts.length, completed: 0, succeeded: 0, failed: 0, stopRequested: false, tabId: null, navigation: null };
+  reelRefreshStatus.clear();
   batchRun = run;
   batchLog.length = 0;
   setBatchStatus(`Chuẩn bị quét ${run.total} tài khoản ${platform === 'facebook' ? 'Facebook' : 'TikTok'}…`, `Preparing to scan ${run.total} ${platform === 'facebook' ? 'Facebook' : 'TikTok'} accounts…`);
@@ -1058,6 +1066,86 @@ async function toggleUsed(reel: Reel) {
   }
 }
 
+function reelRefreshKey(reel: Reel): string {
+  return `${reelIdentity(reel)}|${pageKey(reel) || ''}`;
+}
+
+async function refreshSavedReel(reel: Reel) {
+  const key = reelRefreshKey(reel);
+  const reelId = reelIdFromUrl(reel.reel_url);
+  if (!reelId || refreshingReelKey || activeScan || scanStarting || scanFinalizing || batchRun || deletingAccount || coverBusy || groupBusy) return;
+  refreshingReelKey = key;
+  reelRefreshStatus.set(key, { vi: 'Đang mở Reel và đọc số liệu…', en: 'Opening the Reel and reading its metrics…', error: false });
+  render();
+  scanButtons(false);
+  let openedTabId: number | null = null;
+  try {
+    if (typeof chrome === 'undefined' || !chrome.tabs || !chrome.scripting || !chrome.permissions) throw new Error('Tính năng này chỉ hoạt động trong Chrome Extension.');
+    const granted = await chrome.permissions.request({ origins: ['https://*.facebook.com/*'] });
+    if (!granted) throw new Error('Chrome chưa được cấp quyền đọc Reel Facebook.');
+    const [active] = await chrome.tabs.query({ active: true, currentWindow: true });
+    let tabId: number;
+    if (active?.id && reelIdFromUrl(active.url || '') === reelId) {
+      tabId = active.id;
+      await reloadAndWait(tabId);
+    } else {
+      const tab = await chrome.tabs.create({ active: false, url: `https://www.facebook.com/reel/${reelId}` });
+      if (!tab.id) throw new Error('Không mở được Reel để cập nhật.');
+      tabId = tab.id;
+      openedTabId = tab.id;
+    }
+    const snapshot: ReelMetricsSnapshot = { reelId, views: null, likes: null, comments: null, shares: null };
+    const startedAt = Date.now();
+    let firstMetricAt: number | null = null;
+    let lastNewMetricAt: number | null = null;
+    let lastReadError: unknown = null;
+    while (Date.now() - startedAt < 15_000) {
+      try {
+        const [injection] = await chrome.scripting.executeScript({ target: { tabId }, func: readReelMetricsFromOpenTab });
+        const current = injection?.result;
+        if (current?.reelId === reelId) {
+          for (const metric of ['views', 'likes', 'comments', 'shares'] as const) {
+            if (current[metric] !== null && current[metric] !== snapshot[metric]) lastNewMetricAt = Date.now();
+            snapshot[metric] = current[metric] ?? snapshot[metric];
+          }
+          if (firstMetricAt === null && lastNewMetricAt !== null) firstMetricAt = lastNewMetricAt;
+          if (snapshot.likes !== null && snapshot.comments !== null && snapshot.shares !== null) break;
+        }
+      } catch (error) {
+        // The new tab can reject script injection while Facebook replaces its initial document.
+        lastReadError = error;
+      }
+      if (lastNewMetricAt !== null && Date.now() - lastNewMetricAt >= 2_500) break;
+      if (firstMetricAt !== null && Date.now() - firstMetricAt >= 6_000) break;
+      await new Promise(resolve => setTimeout(resolve, 300));
+    }
+    const fields = (['views', 'likes', 'comments', 'shares'] as const).filter(key => snapshot[key] !== null);
+    if (!fields.length) {
+      if (lastReadError) throw lastReadError;
+      throw new Error('Facebook chưa hiển thị số liệu của Reel này. Hãy mở Reel để kiểm tra rồi thử lại.');
+    }
+    const collectedAt = new Date().toISOString();
+    allReels = await updateReels(current => mergeSavedReelMetrics(current, reel, snapshot, collectedAt));
+    const names: Record<typeof fields[number], [string, string]> = {
+      views: ['view', 'views'], likes: ['like', 'likes'], comments: ['comment', 'comments'], shares: ['share', 'shares']
+    };
+    reelRefreshStatus.set(key, {
+      vi: `Đã đọc lại ${fields.map(key => names[key][0]).join(', ')}.${fields.length < 4 ? ' Các chỉ số còn thiếu chưa được Facebook hiển thị.' : ''}`,
+      en: `Refreshed ${fields.map(key => names[key][1]).join(', ')}.${fields.length < 4 ? ' Facebook did not show the remaining metrics.' : ''}`,
+      error: false
+    });
+    refreshFilterOptions();
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'Không thể cập nhật Reel.';
+    reelRefreshStatus.set(key, { vi: message, en: translateError(message, 'en'), error: true });
+  } finally {
+    if (openedTabId !== null && chrome?.tabs) await chrome.tabs.remove(openedTabId).catch(() => {});
+    refreshingReelKey = null;
+    render();
+    scanButtons(false);
+  }
+}
+
 function render() {
   const filters = currentFilters();
   const usageFilter = el<HTMLSelectElement>('usage-filter').value as UsageFilter;
@@ -1117,6 +1205,7 @@ function render() {
   visibleReels.forEach((reel, i) => {
     const row = document.createElement('article');
     const id = reelIdentity(reel);
+    const refreshKey = reelRefreshKey(reel);
     const used = usedVideoIds.has(id);
     row.className = `reel-card${used ? ' used' : ''}`;
     const top = document.createElement('div'); top.className = 'reel-top';
@@ -1144,7 +1233,25 @@ function render() {
     usedButton.textContent = t(used ? '✓ Đã dùng · Bỏ đánh dấu' : '○ Đánh dấu đã dùng', used ? '✓ Used · Mark unused' : '○ Mark as used');
     usedButton.disabled = usageBusy.has(id);
     usedButton.addEventListener('click', () => void toggleUsed(reel));
-    row.append(usedButton);
+    const actions = document.createElement('div');
+    actions.className = 'reel-actions';
+    actions.append(usedButton);
+    if (reelIdFromUrl(reel.reel_url)) {
+      const refresh = document.createElement('button');
+      refresh.type = 'button';
+      refresh.className = 'reel-refresh';
+      refresh.textContent = t(refreshingReelKey === refreshKey ? 'Đang đọc…' : '↻ Cập nhật', refreshingReelKey === refreshKey ? 'Reading…' : '↻ Update');
+      refresh.title = t('Đọc lại số liệu từ trang Reel này', 'Read metrics from this Reel page again');
+      refresh.disabled = deletionLocked() || !!refreshingReelKey;
+      refresh.addEventListener('click', () => void refreshSavedReel(reel));
+      actions.append(refresh);
+    }
+    row.append(actions);
+    const refreshStatus = reelRefreshStatus.get(refreshKey);
+    if (refreshStatus) {
+      const status = addText(row, 'p', `reel-refresh-status${refreshStatus.error ? ' error' : ''}`, t(refreshStatus.vi, refreshStatus.en));
+      status.setAttribute('role', 'status');
+    }
     list.append(row);
   });
 }
@@ -1277,7 +1384,7 @@ function downloadExport(format: 'csv' | 'xlsx') {
 el<HTMLButtonElement>('csv-button').addEventListener('click', () => downloadExport('csv'));
 el<HTMLButtonElement>('xlsx-button').addEventListener('click', () => downloadExport('xlsx'));
 function deletionLocked(): boolean {
-  return !!activeScan || scanStarting || scanFinalizing || !!batchRun || deletingAccount || groupBusy || coverBusy;
+  return !!activeScan || scanStarting || scanFinalizing || !!batchRun || deletingAccount || groupBusy || coverBusy || !!refreshingReelKey;
 }
 
 async function deleteAccountData(key: string, label: string) {
